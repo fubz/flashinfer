@@ -94,6 +94,7 @@ META = OpMeta(
 
 if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
     from . import glm_unpooled as glm_unpooled  # noqa: F401
+    from . import hy41_kpool as hy41_kpool  # noqa: F401
     from .api import *  # noqa: F401,F403
 
 install_lazy_api(globals(), META)
@@ -102,8 +103,8 @@ _BASE_GETATTR = __getattr__  # noqa: F821
 
 
 def __getattr__(name: str) -> Any:
-    if name == "glm_unpooled":
-        value = importlib.import_module(".glm_unpooled", __name__)
+    if name in ("glm_unpooled", "hy41_kpool"):
+        value = importlib.import_module("." + name, __name__)
         globals()[name] = value
         return value
     return _BASE_GETATTR(name)

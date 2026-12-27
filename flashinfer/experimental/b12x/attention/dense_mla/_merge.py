@@ -15,6 +15,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled, pack_f32x2_to_bfloat2
+from b12x._lib.intrinsics.math import fmax_f32
 from b12x._lib.intrinsics.memory import (
     elem_offset_2d_i64,
     get_ptr_as_int64,
@@ -53,10 +54,18 @@ def _ld_global_cs_v2_u32(
 class DenseMlaMergeKernel:
     """Merge normalized split partials and emit natural-log LSE."""
 
-    def __init__(self, num_splits: int, value_dim: int, *, partial_fp32: bool = False):
+    def __init__(
+        self,
+        num_splits: int,
+        value_dim: int,
+        *,
+        partial_fp32: bool = False,
+        attention_sink: bool = False,
+    ):
         num_splits = _require_exact_int("num_splits", num_splits)
         value_dim = _require_exact_int("value_dim", value_dim)
         partial_fp32 = _require_exact_bool("partial_fp32", partial_fp32)
+        attention_sink = _require_exact_bool("attention_sink", attention_sink)
         if not 1 <= num_splits <= _MAX_GRID_YZ:
             raise ValueError(f"num_splits must be in [1, {_MAX_GRID_YZ}]")
         if value_dim not in (512, 1024):
@@ -64,6 +73,7 @@ class DenseMlaMergeKernel:
         self.num_splits = num_splits
         self.value_dim = value_dim
         self.partial_fp32 = partial_fp32
+        self.has_attn_sink = attention_sink
 
     def _get_shared_storage_cls(self):
         """Return the per-CTA split-weight storage.
@@ -95,6 +105,7 @@ class DenseMlaMergeKernel:
         partial_lse: cute.Tensor,
         output: cute.Tensor,
         final_lse: cute.Tensor,
+        attn_sink: cute.Tensor,
         active_splits: Int32,
         stream: cuda.CUstream,
     ):
@@ -103,6 +114,7 @@ class DenseMlaMergeKernel:
             partial_lse,
             output,
             final_lse,
+            attn_sink,
             active_splits,
         ).launch(
             grid=(output.shape[0], output.shape[1], 1),
@@ -117,6 +129,7 @@ class DenseMlaMergeKernel:
         partial_lse: cute.Tensor,
         output: cute.Tensor,
         final_lse: cute.Tensor,
+        attn_sink: cute.Tensor,
         active_splits: Int32,
     ):
         thread, _, _ = cute.arch.thread_idx()
@@ -158,6 +171,12 @@ class DenseMlaMergeKernel:
                 if part_lse > merged_max:
                     merged_max = part_lse
                 split += Int32(32)
+            if cutlass.const_expr(self.has_attn_sink):
+                # The learned sink is one extra natural-log logit with a zero
+                # value vector; partial LSEs are base-2.
+                sink_log2 = Float32(attn_sink[head]) * Float32(1.4426950408889634)
+                if sink_log2 > merged_max:
+                    merged_max = sink_log2
 
             for offset in (16, 8, 4, 2, 1):
                 other_max = cute.arch.shuffle_sync_bfly(
@@ -188,6 +207,11 @@ class DenseMlaMergeKernel:
                     merged_sum,
                     offset=offset,
                 )
+
+            if cutlass.const_expr(self.has_attn_sink):
+                if lane == Int32(0):
+                    if merged_max != Float32(-Float32.inf):
+                        merged_sum += exp2_approx(sink_log2 - merged_max)
 
             if lane == Int32(0):
                 inverse = Float32(0.0)

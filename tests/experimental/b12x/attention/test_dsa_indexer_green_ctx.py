@@ -249,7 +249,7 @@ def test_dsa_indexer_tuning_and_mxfp4_respect_reserve_sms() -> None:
         ]
         == 40
     )
-    assert TUNING.query_schema_version == 26
+    assert TUNING.query_schema_version == 27
 
     mxfp4_query = DsaIndexerQuery(
         source_layout="paged",

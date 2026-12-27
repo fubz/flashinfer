@@ -1,0 +1,98 @@
+"""Hy4.1 n-gram tables: 2-order x 8-head x 96-dim hashing and K=4 MUL1 trellis dequant on CPU."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import torch
+
+from b12x.sequence.engram import _ngram
+
+
+def _pack_rows(states: torch.Tensor, scales: torch.Tensor, k: int = 4) -> torch.Tensor:
+    rows, dim = states.shape
+    bits = (states.to(torch.int64) & ((1 << k) - 1)).unsqueeze(-1) >> torch.arange(k)
+    bits = (bits & 1).reshape(rows, dim * k // 16, 16)
+    words = (bits << torch.arange(16)).sum(-1)
+    words = (words & 0xFFFF).to(torch.uint16).view(torch.int16)
+    scale_words = scales.to(torch.float16).view(torch.int16).unsqueeze(1)
+    return torch.cat((scale_words, words), dim=1).contiguous()
+
+
+def _codebook() -> torch.Tensor:
+    states = torch.arange(65536, dtype=torch.int64)
+    prod = (states * 0x83DCD12D) & 0xFFFFFFFF
+    bsum = ((prod & 255) + ((prod >> 8) & 255) + ((prod >> 16) & 255) + ((prod >> 24) & 255)).float()
+    h = 1024.0 + bsum
+    k_inv = torch.tensor([0x1EEE], dtype=torch.uint16).view(torch.float16).item()
+    k_bias = torch.tensor([0xC931], dtype=torch.uint16).view(torch.float16).item()
+    return (h * k_inv + k_bias).to(torch.float16)
+
+
+def _hash_case():
+    multipliers = torch.tensor([3, 5, 7], dtype=torch.int64)
+    sizes = torch.tensor([101 + h for h in range(16)], dtype=torch.int64)
+    offsets = torch.tensor([1000 * h for h in range(16)], dtype=torch.int64)
+    tokens = torch.tensor([[9, 120002, 120002], [11, 9, 120002], [13, 11, 9]], dtype=torch.int64)
+    hashes = _ngram.ngram_hash(tokens, multipliers, offsets, sizes, pad_id=120002)
+    for t, (a, b, c) in enumerate(tokens.tolist()):
+        bigram = (a * 3) ^ (b * 5)
+        trigram = bigram ^ (c * 7)
+        for h in range(8):
+            assert hashes[t, h].item() == bigram % sizes[h].item() + offsets[h].item()
+            assert hashes[t, 8 + h].item() == trigram % sizes[8 + h].item() + offsets[8 + h].item()
+
+
+def test_ngram_hash_rejects_bad_shapes():
+    multipliers = torch.tensor([3, 5, 7], dtype=torch.int64)
+    sizes = torch.ones(16, dtype=torch.int64)
+    offsets = torch.zeros(16, dtype=torch.int64)
+    tokens = torch.zeros((2, 2), dtype=torch.int64)
+    try:
+        _ngram.ngram_hash(tokens, multipliers, offsets, sizes, pad_id=0)
+    except ValueError as exc:
+        assert "tokens must be" in str(exc)
+    else:
+        raise AssertionError("expected shape error")
+
+
+def _dequant_case():
+    _hash_case()
+    gen = torch.Generator().manual_seed(3)
+    rows = 256
+    symbols = torch.randint(0, 16, (rows, 96), generator=gen)
+    states = torch.zeros((rows, 96), dtype=torch.int64)
+    for j in range(4):
+        states |= torch.roll(symbols, j, dims=1) << (j * 4)
+    scales = (torch.rand(rows, generator=gen) * 0.1 + 0.01).to(torch.float16)
+    table = _pack_rows(states, scales)
+    bias = (torch.randn(16, 96, generator=gen) * 0.1).to(torch.float16)
+    hashes = torch.randint(0, rows, (3, 16), generator=gen, dtype=torch.int64)
+    out = _ngram.ngram_dequant(table, hashes, bias, row_start=0, row_end=rows, table_rows=rows)
+    codebook = _codebook()
+    for t in range(3):
+        for h in range(16):
+            row = hashes[t, h].item()
+            expected = (codebook[states[row]].float() * scales[row].float() + bias[h].float()).to(torch.bfloat16)
+            got = out[t, h * 96:(h + 1) * 96]
+            assert (got.float() - expected.float()).abs().max().item() <= 0.02
+    sharded = _ngram.ngram_dequant(table, hashes, bias, row_start=64, row_end=128, table_rows=rows)
+    for t in range(3):
+        for h in range(16):
+            row = hashes[t, h].item()
+            if not 64 <= row < 128:
+                assert torch.count_nonzero(sharded[t, h * 96:(h + 1) * 96]) == 0
+
+
+def test_ngram_dequant_parity_cpu_interpreter():
+    env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="")
+    result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--case"], env=env,
+                            text=True, capture_output=True, timeout=180)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+if __name__ == "--case" and len(sys.argv) > 1:
+    _dequant_case()

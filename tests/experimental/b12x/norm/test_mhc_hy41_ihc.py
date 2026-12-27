@@ -1,0 +1,102 @@
+"""Hy4.1 pre-only iHC: hidden 3072 planning and Triton reference parity on CPU."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+
+from b12x.norm import mhc
+from b12x.norm.mhc import _ihc, _impl, _kernels, _tuning
+from b12x.norm.mhc._tuning import MhcQuery, TUNING
+from b12x.preparation import DeviceIdentity, FrozenMapping
+
+SM120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+
+
+def _query(*, tokens: int, operation: str = "pre", lagged: bool = True,
+           norm: bool = False) -> MhcQuery:
+    hidden = 3072
+    return MhcQuery(
+        dtype="bfloat16", max_tokens=tokens, hidden_size=hidden, split_k=hidden * 4 // 256,
+        operation=operation, expanded_residual=(operation == "pre"), lagged_mix=lagged,
+        has_norm_weight=norm, rms_eps=1e-5, norm_eps=1e-5 if norm else 0.0,
+        sinkhorn_iters=20, smem_limit=99 << 10,
+        controls=FrozenMapping({"B12X_AUTOTUNE_EFFORT": "off"}),
+    )
+
+
+def test_mhc_accepts_hidden_3072_geometry():
+    assert 3072 in _impl.MHC_SUPPORTED_HIDDEN_SIZES
+    assert 3072 in _impl._COLLAPSE_SUPPORTED_HIDDEN_SIZES
+    assert _impl._supports_mhc_post_hidden(3072)
+    assert 3072 in _kernels._SUPPORTED_HIDDEN_SIZES
+    assert _kernels._source_tiles_for_hidden(3072) == 24
+    assert _kernels._split_k_for_hidden(3072) == 48
+    assert _kernels._hidden_specialization_name(3072) == "hidden3072"
+
+
+@pytest.mark.parametrize("operation,lagged,norm", [("pre", True, False), ("post_pre", True, True),
+                                                    ("pre", False, False)])
+@pytest.mark.parametrize("tokens", [1, 16, 256, 1024])
+def test_mhc_planning_for_hidden_3072(operation, lagged, norm, tokens):
+    query = _query(tokens=tokens, operation=operation, lagged=lagged, norm=norm)
+    config = TUNING.default_config(query, SM120)
+    TUNING.validate_config(query, config, SM120)
+    assert config.backend in ("native", "tf32_fused", "tf32_tma", "tf32_gram_proj")
+
+
+def test_mhc_plan_accepts_hidden_3072_caps():
+    caps = mhc.Caps(device="cpu", max_tokens=16, hidden_size=3072)
+    plan = mhc.plan(caps, invocation=FrozenMapping({
+        "operation": "pre", "output_mode": "provided", "expanded_residual": True,
+        "lagged_mix": True, "rms_eps": 1e-5, "hc_eps": 1e-6, "sinkhorn_iters": 20,
+    }))
+    assert plan.query.hidden_size == 3072 and plan.query.split_k == 48
+
+
+def _ihc_case():
+    gen = torch.Generator().manual_seed(7)
+    hidden = 3072
+    for tokens in (0, 1, 4):
+        x = (torch.randn(tokens, 4, hidden, generator=gen) / 3).to(torch.bfloat16)
+        fn = (torch.randn(8, 4 * hidden, generator=gen) / 64).float()
+        scale = torch.tensor([0.01, -0.02], dtype=torch.float32)
+        base = (torch.randn(8, generator=gen) / 5).float()
+        gates = _ihc.ihc_mix(x, fn, scale, base, rms_eps=1e-5, hc_eps=1e-6)
+        flat = x.flatten(1).float()
+        mixes = flat @ fn.t() * torch.rsqrt(flat.square().mean(-1, keepdim=True) + 1e-5)
+        pre = torch.sigmoid(mixes[:, :4] * scale[0] + base[:4]) + 1e-6
+        post = 2.0 * torch.sigmoid(mixes[:, 4:] * scale[1] + base[4:]) + 1e-6
+        expected = torch.cat((pre, post), 1)
+        if tokens == 0:
+            assert gates.shape == (0, 8)
+            continue
+        torch.testing.assert_close(gates, expected, rtol=0, atol=1e-6)
+        y = _ihc.ihc_apply(x, gates)
+        y_ref = (gates[:, :4, None] * x.float()).sum(1).to(torch.bfloat16)
+        torch.testing.assert_close(y, y_ref, rtol=0, atol=1.0 / 64)
+    # hc_head: four-column collapse with magnitude-free sigmoid and eps.
+    x = (torch.randn(2, 4, hidden, generator=gen) / 3).to(torch.bfloat16)
+    hfn = (torch.randn(4, 4 * hidden, generator=gen) / 64).float()
+    hscale = torch.tensor([0.01], dtype=torch.float32)
+    hbase = (torch.randn(4, generator=gen) / 5).float()
+    hg = _ihc.ihc_head_collapse(x, hfn, hscale, hbase, hc_eps=1e-6)
+    flat = x.flatten(1).float()
+    hm = flat @ hfn.t() * torch.rsqrt(flat.square().mean(-1, keepdim=True) + 1e-5)
+    torch.testing.assert_close(hg, torch.sigmoid(hm * hscale[0] + hbase) + 1e-6, rtol=0, atol=1e-6)
+
+
+def test_ihc_triton_parity_cpu_interpreter():
+    env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="")
+    result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--case"], env=env,
+                            text=True, capture_output=True, timeout=180)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+if __name__ == "--case" and len(sys.argv) > 1:
+    _ihc_case()
