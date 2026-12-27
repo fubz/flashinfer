@@ -82,6 +82,10 @@ class Caps:
     physical_record_width: int = K3_ABSORBED_DIM
     window_size: int | None = None
     causal: bool = True
+    # When set, ``bind`` requires a per-head FP32 ``attention_sink_bias``
+    # operand; the learned sink logit participates in the softmax denominator
+    # and LSE but contributes no value vector.
+    attention_sink: bool = False
     use_cuda_graph: bool = False
     budget: Budget | None = None
     # FP32 storage avoids BF16 rounding of normalized split partials before
@@ -92,6 +96,8 @@ class Caps:
         object.__setattr__(self, "device", _canonical_device(self.device))
         if type(self.causal) is not bool:
             raise TypeError("dense MLA causal must be a bool")
+        if type(self.attention_sink) is not bool:
+            raise TypeError("dense MLA attention_sink must be a bool")
         if self.partial_dtype not in (torch.bfloat16, torch.float32):
             raise TypeError(
                 "dense MLA partial_dtype must be torch.bfloat16 or torch.float32"
@@ -301,6 +307,7 @@ class Scratch:
     v_head_dim: int
     window_size: int | None
     causal: bool
+    attention_sink: bool
     num_splits: int
     chunks_per_split: int
     query_tile: int
@@ -325,6 +332,7 @@ class Binding:
     q_scale: torch.Tensor | None
     sm_scale: float
     active_splits: int
+    attention_sink_bias: torch.Tensor | None
     query_quant: static_fp8_quant.Binding | None
 
 
@@ -439,6 +447,7 @@ def _validate_binding(
     q_scale: torch.Tensor | None,
     sm_scale: float,
     active_splits: int,
+    attention_sink_bias: torch.Tensor | None,
 ) -> Binding:
     if q.ndim != 3 or tuple(q.shape[1:]) != (
         scratch.num_q_heads,
@@ -543,6 +552,29 @@ def _validate_binding(
             scale=q_scale,
             max_numel=(scratch.max_total_q * scratch.num_q_heads * scratch.head_dim),
         )
+    if attention_sink_bias is not None:
+        if not scratch.attention_sink:
+            raise ValueError(
+                "dense MLA plan does not declare an attention sink; "
+                "construct Caps with attention_sink=True"
+            )
+        if attention_sink_bias.dtype != torch.float32:
+            raise TypeError("dense MLA attention_sink_bias must be float32")
+        if tuple(attention_sink_bias.shape) != (scratch.num_q_heads,):
+            raise ValueError(
+                "dense MLA attention_sink_bias must have shape "
+                f"({scratch.num_q_heads},), got {tuple(attention_sink_bias.shape)}"
+            )
+        if attention_sink_bias.device != scratch.device:
+            raise ValueError("attention_sink_bias device does not match dense MLA plan")
+        if int(attention_sink_bias.stride(0)) != 1:
+            raise ValueError("attention_sink_bias must be contiguous")
+        _storage_bounds(attention_sink_bias, name="attention_sink_bias")
+        attention_sink_bias = attention_sink_bias.detach()
+    elif scratch.attention_sink:
+        raise ValueError(
+            "dense MLA plan declares an attention sink; attention_sink_bias is required"
+        )
     sm_scale = float(sm_scale)
     if not (sm_scale > 0.0):
         raise ValueError("sm_scale must be positive")
@@ -564,6 +596,7 @@ def _validate_binding(
         q_scale=q_scale,
         sm_scale=sm_scale,
         active_splits=active_splits,
+        attention_sink_bias=attention_sink_bias,
         query_quant=query_quant,
     )
 
@@ -628,6 +661,7 @@ def _materialize(
         v_head_dim=caps.v_head_dim,
         window_size=caps.window_size,
         causal=caps.causal,
+        attention_sink=caps.attention_sink,
         num_splits=layout.num_splits,
         chunks_per_split=layout.chunks_per_split,
         query_tile=query_tile,
@@ -679,6 +713,7 @@ class Plan:
         sm_scale: float = K3_SM_SCALE,
         active_splits: int | None = None,
         lse_output: torch.Tensor | None = None,
+        attention_sink_bias: torch.Tensor | None = None,
     ) -> Binding:
         storage = scratch_tensor(
             scratch,
@@ -713,6 +748,12 @@ class Plan:
                 owner="dense MLA LSE output",
             )
             scratch_views.final_lse = lse_output
+        if attention_sink_bias is not None:
+            require_disjoint(
+                attention_sink_bias,
+                (output, storage),
+                owner="dense MLA attention sink",
+            )
         return _validate_binding(
             scratch=scratch_views,
             q=q,
@@ -727,6 +768,7 @@ class Plan:
             active_splits=(
                 self.num_splits if active_splits is None else int(active_splits)
             ),
+            attention_sink_bias=attention_sink_bias,
         )
 
 

@@ -52,6 +52,7 @@ def dense_mla_reference(
     v_head_dim: int | None = None,
     window_size: int | None = None,
     causal: bool = True,
+    attention_sink_bias: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute right-aligned dense MLA with optional causal and left-window masks.
 
@@ -73,6 +74,15 @@ def dense_mla_reference(
         raise ValueError("v_head_dim must be in [1, head_dim]")
     if window_size is not None and int(window_size) <= 0:
         raise ValueError("window_size must be positive or None")
+    sink = None
+    if attention_sink_bias is not None:
+        if attention_sink_bias.dtype != torch.float32:
+            raise TypeError("attention_sink_bias must be float32")
+        if tuple(attention_sink_bias.shape) != (int(q.shape[1]),):
+            raise ValueError("attention_sink_bias must have one logit per query head")
+        if attention_sink_bias.device != q.device:
+            raise ValueError("attention_sink_bias must be on the query device")
+        sink = attention_sink_bias.float()
     cache = _cache_rank3(kv_cache, head_dim=head_dim)
     if q.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
         raise TypeError("q must be BF16 or E4M3")
@@ -162,11 +172,20 @@ def dense_mla_reference(
             key = records[visible_begin:visible]
             logits = torch.einsum("hd,kd->hk", q_rows[local_q], key)
             logits = logits * float(sm_scale)
-            probs = torch.softmax(logits, dim=-1)
+            if sink is not None:
+                # The sink participates in the softmax normalizer and LSE but
+                # contributes a zero value vector.
+                all_logits = torch.cat(
+                    (logits, sink[:, None].to(logits.dtype)), dim=-1
+                )
+                probs = torch.softmax(all_logits, dim=-1)[..., :-1]
+                lse[q_begin + local_q] = torch.logsumexp(all_logits, dim=-1)
+            else:
+                probs = torch.softmax(logits, dim=-1)
+                lse[q_begin + local_q] = torch.logsumexp(logits, dim=-1)
             output[q_begin + local_q] = torch.einsum(
                 "hk,kd->hd", probs, key[:, :v_head_dim]
             )
-            lse[q_begin + local_q] = torch.logsumexp(logits, dim=-1)
 
     return output.to(torch.bfloat16), lse
 

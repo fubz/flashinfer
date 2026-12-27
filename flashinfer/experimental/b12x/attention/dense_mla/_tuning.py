@@ -43,6 +43,7 @@ class DenseMlaQuery:
     num_cache_pages: int
     abi: FrozenMapping
     causal: bool = True
+    attention_sink: bool = False
     partial_dtype: str = "bfloat16"
     max_splits: int | None = None
     max_partial_rows: int | None = None
@@ -63,6 +64,7 @@ class DenseMlaQuery:
             "physical_record_width": self.physical_record_width,
             "window_size": self.window_size,
             "causal": self.causal,
+            "attention_sink": self.attention_sink,
             "use_cuda_graph": self.use_cuda_graph,
             "max_page_table_width": self.max_page_table_width,
             "num_cache_pages": self.num_cache_pages,
@@ -426,7 +428,7 @@ def _tuning_parameters(query: DenseMlaQuery, device: DeviceIdentity | None):
 
 TUNING = TuningContract(
     component_id="attention.mla",
-    query_schema_version=24,
+    query_schema_version=25,
     config_schema_version=23,
     query_fields=frozenset(
         {
@@ -443,6 +445,7 @@ TUNING = TuningContract(
             "physical_record_width",
             "window_size",
             "causal",
+            "attention_sink",
             "use_cuda_graph",
             "max_page_table_width",
             "num_cache_pages",

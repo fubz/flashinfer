@@ -40,6 +40,7 @@ _OPERANDS = (
     "cu_seqlens_q",
     "kv_scale",
     "q_scale",
+    "attention_sink_bias",
 )
 
 
@@ -117,7 +118,9 @@ def invocation_from_descriptors(
             or int(fields["alignment"]) <= 0
         ):
             raise ValueError(f"dense MLA {name} ABI descriptor is invalid")
-        if name in ("kv_scale", "q_scale"):
+        if name == "attention_sink_bias":
+            pass
+        elif name in ("kv_scale", "q_scale"):
             if not _is_scalar_shape(shape, strides):
                 raise ValueError(
                     f"dense MLA {name} ABI must be a float32 scalar or one-element view"
@@ -189,6 +192,9 @@ def _canonical_invocation(caps: Caps) -> FrozenMapping:
             "cu_seqlens_q": descriptor((caps.max_batch + 1,), torch.int32),
             "kv_scale": descriptor((1,), torch.float32) if fp8 else None,
             "q_scale": descriptor((1,), torch.float32) if fp8 else None,
+            "attention_sink_bias": descriptor((caps.num_q_heads,), torch.float32)
+            if caps.attention_sink
+            else None,
         },
     )
 
@@ -203,7 +209,7 @@ def _abi(invocation: FrozenMapping) -> FrozenMapping:
         raise ValueError("dense MLA invocation operands must be complete")
     for name in _OPERANDS:
         value = operands[name]
-        if name in ("kv_scale", "q_scale"):
+        if name in ("kv_scale", "q_scale", "attention_sink_bias"):
             if value is not None and not isinstance(value, FrozenMapping):
                 raise TypeError(f"dense MLA {name} ABI must be metadata or None")
         elif not isinstance(value, FrozenMapping):
@@ -318,6 +324,20 @@ def _validate_abi(caps: Caps, abi: FrozenMapping) -> None:
             or int(scale["alignment"]) < 4
         ):
             raise ValueError(f"dense MLA {name} ABI must be an aligned float32 scalar")
+    sink = metadata("attention_sink_bias")
+    if (sink is None) != (not caps.attention_sink):
+        raise ValueError(
+            "dense MLA attention_sink_bias ABI presence differs from Caps.attention_sink"
+        )
+    if sink is not None and (
+        sink["dtype"] != "float32"
+        or tuple(sink["shape"]) != (caps.num_q_heads,)
+        or tuple(sink["strides"]) != (1,)
+        or int(sink["alignment"]) < 4
+    ):
+        raise ValueError(
+            "dense MLA attention_sink_bias ABI must be contiguous float32 [num_q_heads]"
+        )
 
 
 def _query(caps: Caps, abi: FrozenMapping) -> DenseMlaQuery:
@@ -335,6 +355,7 @@ def _query(caps: Caps, abi: FrozenMapping) -> DenseMlaQuery:
         physical_record_width=caps.physical_record_width,
         window_size=caps.window_size,
         causal=caps.causal,
+        attention_sink=caps.attention_sink,
         use_cuda_graph=caps.use_cuda_graph,
         max_page_table_width=caps.max_page_table_width,
         num_cache_pages=caps.num_cache_pages,
@@ -363,6 +384,7 @@ def _caps(query: DenseMlaQuery, config: DenseMlaConfig, device: torch.device) ->
         physical_record_width=query.physical_record_width,
         window_size=query.window_size,
         causal=query.causal,
+        attention_sink=query.attention_sink,
         use_cuda_graph=query.use_cuda_graph,
         partial_dtype=_dtype(query.partial_dtype),
         budget=__import__(
@@ -411,6 +433,7 @@ def compile_dense_mla(query_payload, config_payload, ordinal):
         cu = operand("cu_seqlens_q")
         kv_scale = operand("kv_scale")
         q_scale = operand("q_scale")
+        attention_sink_bias = operand("attention_sink_bias")
         assert all(
             value is not None
             for value in (
@@ -438,6 +461,7 @@ def compile_dense_mla(query_payload, config_payload, ordinal):
             q_scale=q_scale,
             sm_scale=1.0,
             active_splits=layout.num_splits,
+            attention_sink_bias=attention_sink_bias,
             query_quant=None,
         )
         forward, merge = _kernel._compile_entries(binding)

@@ -81,6 +81,7 @@ META = OpMeta(
 )
 
 if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
+    from . import hy41_kpool  # noqa: F401
     from .api import *  # noqa: F401,F403
 
 install_lazy_api(globals(), META)

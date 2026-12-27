@@ -90,6 +90,14 @@ from ._combine_norm_prep import (
     plan_combine_norm_mxfp8,
     run_combine_norm_mxfp8,
 )
+from ._ihc import (
+    IHC_HEAD_MIXES as IHC_HEAD_MIXES,
+    IHC_MIXES as IHC_MIXES,
+    IHC_MULT as IHC_MULT,
+    ihc_apply as ihc_apply,
+    ihc_head_collapse as ihc_head_collapse,
+    ihc_mix as ihc_mix,
+)
 from ._fused_mhc_combine_norm_mxfp8 import (
     FusedMhcCombineNormMxfp8Kernel,
     clear_fused_mhc_combine_norm_mxfp8_cache,

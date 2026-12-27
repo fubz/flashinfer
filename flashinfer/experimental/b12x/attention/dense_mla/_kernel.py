@@ -108,6 +108,7 @@ def _signature(binding: Binding) -> tuple[object, ...]:
         scratch.v_head_dim,
         scratch.window_size,
         scratch.causal,
+        scratch.attention_sink,
         str(scratch.partial_dtype),
         tuple(int(value) for value in binding.q.stride()),
         tuple(int(value) for value in binding.kv_cache.stride()),
@@ -172,6 +173,7 @@ def _forward_launch(binding: Binding) -> _ForwardLaunch:
         value_dim=scratch.v_head_dim,
         window_size=scratch.window_size,
         causal=scratch.causal,
+        attention_sink=scratch.attention_sink,
     )
 
     q_bytes = _byte_base_pointer(binding.q)
@@ -188,6 +190,11 @@ def _forward_launch(binding: Binding) -> _ForwardLaunch:
         binding.kv_scale if binding.kv_scale is not None else unused_scale_storage
     )
     q_scale = binding.q_scale if binding.q_scale is not None else unused_scale_storage
+    attn_sink = (
+        binding.attention_sink_bias
+        if binding.attention_sink_bias is not None
+        else unused_scale_storage
+    )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     args = (
         _to_cute(
@@ -231,6 +238,7 @@ def _forward_launch(binding: Binding) -> _ForwardLaunch:
         _to_cute(partial_lse, cutlass.Float32, align=4),
         _to_cute(kv_scale, cutlass.Float32, align=4),
         _to_cute(q_scale, cutlass.Float32, align=4),
+        _to_cute(attn_sink, cutlass.Float32, align=4),
         Float32(float(binding.sm_scale) * _LOG2_E),
         Int64(int(binding.q.stride(0)) * binding.q.element_size()),
         Int64(int(binding.q.stride(1)) * binding.q.element_size()),
@@ -244,7 +252,7 @@ def _forward_launch(binding: Binding) -> _ForwardLaunch:
     )
     spec = KernelCompileSpec.from_fields(
         "attention.dense_mla.forward",
-        9,
+        10,
         key_field("dtype", "fp8" if fp8 else "bf16"),
         key_field("heads", scratch.num_q_heads),
         key_field("page_size", scratch.page_size),
@@ -258,6 +266,7 @@ def _forward_launch(binding: Binding) -> _ForwardLaunch:
         key_field("v_head_dim", scratch.v_head_dim),
         key_field("window_size", scratch.window_size),
         key_field("causal", scratch.causal),
+        key_field("attention_sink", scratch.attention_sink),
         key_field("record_stride_bytes", layout.record_stride_bytes),
         *_partial_key_fields(scratch),
         tensor_key(
@@ -301,6 +310,7 @@ def _merge_launch(binding: Binding) -> _MergeLaunch | None:
         scratch.num_splits,
         scratch.v_head_dim,
         partial_fp32=_partial_fp32(scratch),
+        attention_sink=scratch.attention_sink,
     )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     args = (
@@ -317,15 +327,23 @@ def _merge_launch(binding: Binding) -> _MergeLaunch | None:
             dynamic_layout=True,
         ),
         _to_cute(scratch.final_lse, cutlass.Float32, align=4),
+        _to_cute(
+            binding.attention_sink_bias
+            if binding.attention_sink_bias is not None
+            else scratch.final_lse.reshape(-1)[:1],
+            cutlass.Float32,
+            align=4,
+        ),
         Int32(binding.active_splits),
         stream,
     )
     spec = KernelCompileSpec.from_fields(
         "attention.dense_mla.merge",
-        6,
+        7,
         key_field("num_splits", scratch.num_splits),
         key_field("heads", scratch.num_q_heads),
         key_field("v_head_dim", scratch.v_head_dim),
+        key_field("attention_sink", scratch.attention_sink),
         *_partial_key_fields(scratch),
         tensor_key(
             "partial_output",

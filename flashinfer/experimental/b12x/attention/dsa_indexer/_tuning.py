@@ -66,6 +66,7 @@ class DsaIndexerQuery:
     reserve_sms: int = 0
     active_sm_count: int = 0
     max_kv_len: int = 0
+    index_kpool: int = 1
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
 
@@ -127,6 +128,16 @@ def _validate_query(query: DsaIndexerQuery, _device: DeviceIdentity | None) -> N
         raise ValueError("unsupported DSA route")
     if query.page_size <= 0 or query.max_q_rows <= 0 or query.top_k <= 0:
         raise ValueError("DSA capacities must be positive")
+    if type(query.index_kpool) is bool or query.index_kpool not in (1, 4):
+        raise ValueError("DSA index_kpool must be 1 or 4")
+    if query.index_kpool != 1 and (
+        query.cache_format != "fp8"
+        or query.top_k % query.index_kpool
+        or query.top_k < query.index_kpool
+    ):
+        raise ValueError(
+            "DSA pooled index_kpool requires cache_format='fp8' and a topk divisible by index_kpool"
+        )
     if int(query.max_kv_len) < 0:
         raise ValueError("DSA max_kv_len must be non-negative")
     if not isinstance(query.operands, FrozenMapping):
@@ -732,7 +743,7 @@ def _parameters(query, device):
 
 TUNING = TuningContract(
     component_id="attention.dsa_indexer",
-    query_schema_version=26,
+    query_schema_version=27,
     config_schema_version=25,
     query_fields=frozenset(DsaIndexerQuery.__dataclass_fields__),
     config_fields=frozenset(DsaIndexerConfig.__dataclass_fields__),
