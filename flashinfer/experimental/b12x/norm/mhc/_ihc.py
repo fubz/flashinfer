@@ -155,18 +155,23 @@ def _ihc_apply_kernel(
     X,
     PRE,
     OUT,
+    GS,
     H: tl.constexpr,
     BH: tl.constexpr,
 ):
-    """Collapse four streams with the per-token pre gates (first four columns)."""
+    """Collapse four streams with the per-token pre gates (first four columns).
+
+    ``GS`` is the gate-row stride (``gates.shape[1]``), which is 8 for layer
+    gates and 4 for the ``hc_head`` collapse gates.
+    """
     token = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1).to(tl.int64)
     offs = tile * BH + tl.arange(0, BH)
     mask = offs < H
-    p0 = tl.load(PRE + token * 8 + 0).to(tl.float32)
-    p1 = tl.load(PRE + token * 8 + 1).to(tl.float32)
-    p2 = tl.load(PRE + token * 8 + 2).to(tl.float32)
-    p3 = tl.load(PRE + token * 8 + 3).to(tl.float32)
+    p0 = tl.load(PRE + token * GS + 0).to(tl.float32)
+    p1 = tl.load(PRE + token * GS + 1).to(tl.float32)
+    p2 = tl.load(PRE + token * GS + 2).to(tl.float32)
+    p3 = tl.load(PRE + token * GS + 3).to(tl.float32)
     base = token * 4 * H
     r0 = tl.load(X + base + offs, mask=mask, other=0.0).to(tl.float32)
     r1 = tl.load(X + base + H + offs, mask=mask, other=0.0).to(tl.float32)
@@ -238,7 +243,7 @@ def ihc_apply(x: torch.Tensor, gates: torch.Tensor, out: torch.Tensor | None = N
     bh = min(1024, triton.next_power_of_2(hidden))
     if tokens:
         _ihc_apply_kernel[(tokens, triton.cdiv(hidden, bh))](
-            x, gates, out, H=hidden, BH=bh, num_warps=4,
+            x, gates, out, gates.shape[1], H=hidden, BH=bh, num_warps=4,
         )
     return out
 
