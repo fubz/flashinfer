@@ -80,6 +80,14 @@ def _ihc_case():
         y = _ihc.ihc_apply(x, gates)
         y_ref = (gates[:, :4, None] * x.float()).sum(1).to(torch.bfloat16)
         torch.testing.assert_close(y, y_ref, rtol=0, atol=1.0 / 64)
+    # Regression: ihc_apply must honour the gate row stride. Head gates are
+    # [T, 4] (stride 4), not [T, 8]; reading PRE + token*8 garbles rows >= 1.
+    for tokens in (2, 4):
+        x4 = (torch.randn(tokens, 4, hidden, generator=gen) / 3).to(torch.bfloat16)
+        g4 = torch.rand(tokens, 4, generator=gen).float()
+        y4 = _ihc.ihc_apply(x4, g4)
+        y4_ref = (g4[:, :4, None] * x4.float()).sum(1).to(torch.bfloat16)
+        torch.testing.assert_close(y4, y4_ref, rtol=0, atol=1.0 / 64)
     # hc_head: four-column collapse with magnitude-free sigmoid and eps.
     x = (torch.randn(2, 4, hidden, generator=gen) / 3).to(torch.bfloat16)
     hfn = (torch.randn(4, 4 * hidden, generator=gen) / 64).float()
