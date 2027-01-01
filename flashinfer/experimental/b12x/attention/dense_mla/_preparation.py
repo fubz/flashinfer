@@ -510,6 +510,16 @@ def _compile_query(query: DenseMlaQuery, config: DenseMlaConfig) -> DenseMlaQuer
             if meta is None
             else {"shape": (1,), "strides": (1,), "dtype": "float32", "alignment": 16}
         )
+    canon_abi["attention_sink_bias"] = (
+        None
+        if abi["attention_sink_bias"] is None
+        else {
+            "shape": (query.num_q_heads,),
+            "strides": (1,),
+            "dtype": "float32",
+            "alignment": 16,
+        }
+    )
 
     return DenseMlaQuery(
         mode=canon_mode,
@@ -525,6 +535,7 @@ def _compile_query(query: DenseMlaQuery, config: DenseMlaConfig) -> DenseMlaQuer
         physical_record_width=query.physical_record_width,
         window_size=query.window_size,
         causal=query.causal,
+        attention_sink=query.attention_sink,
         use_cuda_graph=False,
         max_page_table_width=canon_page_table_width,
         num_cache_pages=1,

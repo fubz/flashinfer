@@ -1161,6 +1161,7 @@ def _scratch_matches_caps(
         and scratch.v_head_dim == expected_caps.v_head_dim
         and scratch.window_size == expected_caps.window_size
         and scratch.causal == expected_caps.causal
+        and scratch.attention_sink == expected_caps.attention_sink
         and scratch.partial_dtype == expected_caps.partial_dtype
         and scratch.num_splits == authoritative_layout.num_splits
         and scratch.chunks_per_split == authoritative_layout.chunks_per_split
@@ -1401,31 +1402,37 @@ def _validate_binding(
     )
     if cache.dtype != _FP8 and (kv_scale_raw is not None or q_scale_raw is not None):
         raise ValueError("BF16 dense MLA does not accept quantization scales")
-    attn_sink_bias = attention_sink_bias
-    if attn_sink_bias is not None:
+    attn_sink_bias_raw: torch.Tensor | None = None
+    if attention_sink_bias is not None:
+        attn_sink_bias_raw = _require_tensor(
+            "attention_sink_bias", attention_sink_bias
+        )
         if not scratch.attention_sink:
             raise ValueError(
                 "dense MLA plan does not declare an attention sink; "
                 "construct Caps with attention_sink=True"
             )
-        if attn_sink_bias.dtype != torch.float32:
+        if attn_sink_bias_raw.dtype != torch.float32:
             raise TypeError("dense MLA attention_sink_bias must be float32")
-        if tuple(attn_sink_bias.shape) != (scratch.num_q_heads,):
+        if tuple(attn_sink_bias_raw.shape) != (scratch.num_q_heads,):
             raise ValueError(
                 "dense MLA attention_sink_bias must have shape "
-                f"({scratch.num_q_heads},), got {tuple(attn_sink_bias.shape)}"
+                f"({scratch.num_q_heads},), got {tuple(attn_sink_bias_raw.shape)}"
             )
-        if attn_sink_bias.device != scratch.device:
+        if attn_sink_bias_raw.device != scratch.device:
             raise ValueError("attention_sink_bias device does not match dense MLA plan")
-        if int(attn_sink_bias.stride(0)) != 1:
+        if int(attn_sink_bias_raw.stride(0)) != 1:
             raise ValueError("attention_sink_bias must be contiguous")
-        _storage_bounds(attn_sink_bias, name="attention_sink_bias")
-        attn_sink_bias = attn_sink_bias.detach()
+        if not _tensor_alignment_ok(attn_sink_bias_raw, 4):
+            raise ValueError("attention_sink_bias must be 4-byte aligned")
+        _storage_bounds(attn_sink_bias_raw, name="attention_sink_bias")
     elif scratch.attention_sink:
         raise ValueError(
             "dense MLA plan declares an attention sink; attention_sink_bias is required"
         )
-    attention_sink_bias = attn_sink_bias
+    attention_sink_bias = (
+        None if attn_sink_bias_raw is None else attn_sink_bias_raw.detach()
+    )
 
     sm_scale = _validate_sm_scale(sm_scale)
     active_splits = _require_exact_int("active_splits", active_splits)
@@ -1453,8 +1460,8 @@ def _validate_binding(
         all_operands.append(("kv_scale", kv_scale_raw))
     if q_scale_raw is not None:
         all_operands.append(("q_scale", q_scale_raw))
-    if attention_sink_bias is not None:
-        all_operands.append(("attention_sink_bias", attention_sink_bias))
+    if attn_sink_bias_raw is not None:
+        all_operands.append(("attention_sink_bias", attn_sink_bias_raw))
     writable: list[tuple[str, torch.Tensor]] = [
         ("output", output),
         ("scratch", dense_scratch),

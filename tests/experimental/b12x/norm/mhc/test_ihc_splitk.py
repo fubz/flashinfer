@@ -85,6 +85,7 @@ def test_ihc_splitk_interpreter_subprocess():
     result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--splitk-case"],
                             env=env, text=True, capture_output=True, timeout=600)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "CASE_OK" in result.stdout
 
 
 @pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") == "1",
@@ -109,5 +110,6 @@ def test_ihc_splitk_compile_offline():
     ), target=target)
 
 
-if __name__ == "--splitk-case" and len(sys.argv) > 1:
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--splitk-case":
     test_ihc_splitk_interpreter_subprocess()
+    print("CASE_OK", flush=True)

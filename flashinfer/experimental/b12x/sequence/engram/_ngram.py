@@ -104,7 +104,7 @@ def _ngram_dequant_kernel(
     k_inv = tl.full((), 0x1EEE, tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
     k_bias = tl.full((), 0xC931, tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
     code = (hval * k_inv + k_bias).to(tl.float16).to(tl.float32)
-    bias = tl.load(BIAS + head * DIM + i).to(tl.float32)
+    bias = tl.load(BIAS + head * DIM + i, mask=dim_mask, other=0.0).to(tl.float32)
     value = tl.where(local, code * scale + bias, 0.0)
     tl.store(OUT + t * HEADS * DIM + head * DIM + i, value.to(tl.bfloat16), mask=dim_mask)
 
@@ -144,7 +144,7 @@ def ngram_dequant(table: torch.Tensor, hashes: torch.Tensor, bias: torch.Tensor,
     out = torch.empty((count, NGRAM_HEADS * NGRAM_HEAD_DIM), dtype=torch.bfloat16, device=hashes.device)
     if count:
         _ngram_dequant_kernel[(count, NGRAM_HEADS)](
-            table.contiguous(), hashes, bias.to(table.device).contiguous(), out,
+            table.contiguous(), hashes.contiguous(), bias.to(table.device).contiguous(), out,
             count, table_rows, ROWS=table_rows, SHARD_START=int(row_start), SHARD_END=int(row_end),
             HEADS=NGRAM_HEADS, DIM=NGRAM_HEAD_DIM, DIM_PAD=128, WORDS=NGRAM_WORDS, WORDS_PAD=32,
             num_warps=2,

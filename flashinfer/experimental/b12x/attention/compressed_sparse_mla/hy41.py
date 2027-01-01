@@ -128,6 +128,7 @@ def hy41_latent_attention_kernel(
     q_abs = tl.load(Q_ABS + (row * heads + head) * D_KV + d_kv).to(tl.float32)
     q_rope = tl.load(Q_ROPE + (row * heads + head) * D_ROPE + d_rope).to(tl.float32)
     length = tl.load(LENGTHS + row).to(tl.int32)
+    length = tl.minimum(tl.maximum(length, 0), TOPK_STRIDE)
     m = tl.zeros((), dtype=tl.float32)
     if HAS_SINK:
         m = tl.load(SINK + head).to(tl.float32)

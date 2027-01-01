@@ -71,10 +71,10 @@ class Caps:
     reserve_sms: int = 0
     persistent_merge_state: bool = False
     max_kv_len: int = 0
-    # Hy4.1-flash compressed indexer: pooled keys span ``index_kpool`` tokens
-    # (4). Selection still emits ``topk`` token slots, but the scored width is
-    # in pooled groups (``ceil(tokens/index_kpool)``). 1 keeps the existing
-    # per-token DSV4/GLM contract byte-identical.
+    # Hy4.1-flash compressed indexer plans a kpool=4 key-pooled route (see
+    # ``hy41_kpool``), but the paged indexer has not wired it yet. Only the
+    # existing per-token contract (1) is accepted; anything else fails closed
+    # rather than silently running kpool=1.
     index_kpool: int = 1
 
     def __post_init__(self):
@@ -132,15 +132,10 @@ class Caps:
         object.__setattr__(self, "max_kv_len", max_kv_len)
         validate_reserve_sms(self.reserve_sms)
         kpool = int(self.index_kpool)
-        if type(self.index_kpool) is bool or kpool not in (1, 4):
-            raise ValueError("DSA index_kpool must be 1 or 4")
-        if kpool != 1:
-            if self.cache_format != "fp8":
-                raise ValueError("DSA pooled index_kpool requires cache_format='fp8'")
-            if self.topk % kpool:
-                raise ValueError("DSA pooled index_kpool must divide topk")
-            if self.topk < kpool:
-                raise ValueError("DSA pooled index_kpool must not exceed topk")
+        if type(self.index_kpool) is bool or kpool != 1:
+            raise ValueError(
+                "DSA index_kpool must be 1; pooled kpool=4 is not wired into the paged indexer"
+            )
         object.__setattr__(self, "index_kpool", kpool)
         if self.cache_format == "fp8":
             if self.page_size != PAGED_INDEX_PAGE_SIZE:

@@ -181,7 +181,7 @@ def _make_mxfp4_prefill_query(
 
 
 def test_dsa_indexer_schema_and_knobs_contract() -> None:
-    assert TUNING.query_schema_version == 27
+    assert TUNING.query_schema_version == 26
     assert TUNING.config_schema_version == 27
     assert TUNING.candidate_contract_version == 21
     knobs_by_name = {knob.name: knob for knob in TUNING.knobs}

@@ -456,6 +456,7 @@ def _validate_query(query: DenseMlaQuery, _device: DeviceIdentity | None) -> Non
     )
     num_cache_pages = _require_exact_int("num_cache_pages", query.num_cache_pages)
     _require_exact_bool("causal", query.causal)
+    _require_exact_bool("attention_sink", query.attention_sink)
     _require_exact_bool("use_cuda_graph", query.use_cuda_graph)
     if query.window_size is not None:
         w = _require_exact_int("window_size", query.window_size)

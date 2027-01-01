@@ -315,3 +315,100 @@ def test_reference_rejects_bad_sink():
             q, cache, page_table, cache_seqlens, cu_seqlens_q,
             attention_sink_bias=torch.zeros(HEADS - 1, dtype=torch.float32),
         )
+
+
+@pytest.mark.parametrize("sink", (False, True))
+def test_hy41_compile_query_and_compile_dense_mla_sink(monkeypatch, tmp_path, sink):
+    """Canonical compile query + FakeTensor compile_dense_mla work for both
+    attention_sink=False and attention_sink=True (regression: KeyError on
+    attention_sink_bias and dropped attention_sink flag).
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required for FakeTensor compile path")
+    from cutlass.cutlass_dsl import CuTeDSL
+    import b12x._lib.compiler as b12x_comp
+    from b12x._lib.compile_options import clear_options_cache
+    from b12x.attention.dense_mla import _preparation as prep
+    from b12x.attention.dense_mla._tuning import DenseMlaConfig as Cfg
+
+    monkeypatch.setattr(CuTeDSL._get_dsl().envar, "arch", "sm_120a")
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(tmp_path))
+    b12x_comp.clear_compile_cache()
+    clear_options_cache()
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties",
+        lambda _dev: SimpleNamespace(shared_memory_per_block_optin=101_376),
+    )
+
+    caps = _caps(
+        mode="decode",
+        attention_sink=sink,
+        max_total_q=2,
+        max_batch=2,
+        max_cache_tokens=128,
+        max_page_table_width=128,
+        num_cache_pages=4,
+    )
+    declaration = dense_mla.plan(caps)
+    cfg = Cfg(max_splits=4)
+    canon = prep._compile_query(declaration.query, cfg)
+    assert canon.attention_sink is sink
+    if sink:
+        assert tuple(canon.abi["attention_sink_bias"]["shape"]) == (HEADS,)
+        assert tuple(canon.abi["attention_sink_bias"]["strides"]) == (1,)
+        assert canon.abi["attention_sink_bias"]["dtype"] == "float32"
+    else:
+        assert canon.abi["attention_sink_bias"] is None
+
+    programs = prep.compile_dense_mla(
+        TUNING.encode_query(canon),
+        TUNING.encode_config(prep._compile_config(cfg)),
+        0,
+    )
+    assert set(programs) >= {"forward", "merge"}
+    b12x_comp.clear_compile_cache()
+    clear_options_cache()
+
+
+def test_hy41_scratch_caps_sink_mismatch_rejected():
+    from b12x.attention.dense_mla._scratch import _scratch_matches_caps
+    from b12x.attention.dense_mla._scratch import _dense_mla_scratch_layout
+
+    caps = _caps(mode="extend", attention_sink=True, max_total_q=4, max_batch=1,
+                 max_cache_tokens=8, max_page_table_width=8, num_cache_pages=8)
+    state, scratch_tensor = _state(caps)
+    layout = _dense_mla_scratch_layout(caps, num_splits=1)
+    ops = _operands(4, 8, sink=True)
+    ops["cu_seqlens_q"] = torch.tensor([0, 4], dtype=torch.int32)
+    binding = state.bind(scratch=scratch_tensor, **ops, sm_scale=SM_SCALE)
+    assert _scratch_matches_caps(binding.scratch, caps, layout)
+    plain_caps = _caps(mode="extend", attention_sink=False, max_total_q=4,
+                       max_batch=1, max_cache_tokens=8, max_page_table_width=8,
+                       num_cache_pages=8)
+    assert not _scratch_matches_caps(binding.scratch, plain_caps, layout)
+
+
+def test_hy41_bind_sink_autograd_and_alignment_contracts():
+    caps = _caps(mode="extend", attention_sink=True, max_total_q=4, max_batch=1,
+                 max_cache_tokens=8, max_page_table_width=8, num_cache_pages=8)
+    state, scratch = _state(caps)
+    ops = _operands(4, 8, sink=True)
+    ops["cu_seqlens_q"] = torch.tensor([0, 4], dtype=torch.int32)
+
+    bad_grad = torch.randn(HEADS, dtype=torch.float32, requires_grad=True)
+    with torch.enable_grad():
+        with pytest.raises(RuntimeError, match="attention_sink_bias"):
+            state.bind(scratch=scratch, **dict(ops, attention_sink_bias=bad_grad),
+                       sm_scale=SM_SCALE)
+
+    with pytest.raises(TypeError, match="torch.Tensor"):
+        state.layout.bind(scratch=scratch, **dict(ops, attention_sink_bias=[0.0] * HEADS),
+                          sm_scale=SM_SCALE)
+
+    misaligned_buf = bytearray(HEADS * 4 + 8)
+    misaligned = torch.frombuffer(misaligned_buf, dtype=torch.float32, count=HEADS,
+                                  offset=2)
+    assert misaligned.data_ptr() % 4 != 0
+    with pytest.raises(ValueError, match="4-byte aligned"):
+        state.layout.bind(scratch=scratch, **dict(ops, attention_sink_bias=misaligned),
+                          sm_scale=SM_SCALE)

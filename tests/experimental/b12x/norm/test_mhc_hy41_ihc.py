@@ -104,7 +104,9 @@ def test_ihc_triton_parity_cpu_interpreter():
     result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--case"], env=env,
                             text=True, capture_output=True, timeout=180)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "CASE_OK" in result.stdout
 
 
-if __name__ == "--case" and len(sys.argv) > 1:
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--case":
     _ihc_case()
+    print("CASE_OK", flush=True)

@@ -224,15 +224,9 @@ def _validate_query(query: DsaIndexerQuery, _device: DeviceIdentity | None) -> N
         raise ValueError("unsupported DSA route")
     if query.page_size <= 0 or query.max_q_rows <= 0 or query.top_k <= 0:
         raise ValueError("DSA capacities must be positive")
-    if type(query.index_kpool) is bool or query.index_kpool not in (1, 4):
-        raise ValueError("DSA index_kpool must be 1 or 4")
-    if query.index_kpool != 1 and (
-        query.cache_format != "fp8"
-        or query.top_k % query.index_kpool
-        or query.top_k < query.index_kpool
-    ):
+    if type(query.index_kpool) is bool or query.index_kpool != 1:
         raise ValueError(
-            "DSA pooled index_kpool requires cache_format='fp8' and a topk divisible by index_kpool"
+            "DSA index_kpool must be 1; pooled kpool=4 is not wired into the paged indexer"
         )
     if int(query.max_kv_len) < 0:
         raise ValueError("DSA max_kv_len must be non-negative")
@@ -1384,7 +1378,7 @@ def _parameters(query, device):
 
 TUNING = TuningContract(
     component_id="attention.dsa_indexer",
-    query_schema_version=27,
+    query_schema_version=26,
     config_schema_version=27,
     query_fields=frozenset(DsaIndexerQuery.__dataclass_fields__),
     config_fields=frozenset(DsaIndexerConfig.__dataclass_fields__),
