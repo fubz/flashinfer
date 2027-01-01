@@ -326,7 +326,9 @@ def make_unified_traits(
             n_v_chunks=0,
             nt_per_warp_xv=1,
             kv_gmem_stride=576 * 2,
-            kv_smem_stride=576 * 2,
+            # 128-bit padded row (like dense MLA's 1168B record) so each
+            # 1152-byte record starts bank-rotated instead of 32-way conflicted.
+            kv_smem_stride=576 * 2 + 16,
             q_nope_stride=512 * 2,
             bi=64,
             hpb=16,

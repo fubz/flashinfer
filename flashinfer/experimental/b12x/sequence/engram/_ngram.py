@@ -49,6 +49,7 @@ def _ngram_hash_kernel(
     h = tl.arange(0, HEADS)
     mixed = tl.where(h < 8, bigram, trigram)
     size = tl.load(SIZES + h).to(tl.int64)
+    size = tl.where(size > 0, size, 1)
     offset = tl.load(OFFSETS + h).to(tl.int64)
     rem = mixed % size
     rem = tl.where(rem < 0, rem + size, rem)
@@ -62,7 +63,6 @@ def _ngram_dequant_kernel(
     BIAS,
     OUT,
     tokens,
-    row_start,
     ROWS: tl.constexpr,
     SHARD_START: tl.constexpr,
     SHARD_END: tl.constexpr,
@@ -111,11 +111,21 @@ def _ngram_dequant_kernel(
 
 def ngram_hash(tokens: torch.Tensor, multipliers: torch.Tensor, offsets: torch.Tensor,
                sizes: torch.Tensor, *, pad_id: int) -> torch.Tensor:
-    """Return global table row ids ``[tokens, 16]`` for shifted token windows."""
+    """Return global table row ids ``[tokens, 16]`` for shifted token windows.
+
+    ``pad_id`` is the padding token id written into ``tokens`` by the caller
+    (``build_ngram_windows``); hashing treats it like any other vocabulary id,
+    so it is validated as a non-negative token id and otherwise only carried in
+    the signature for the caller's contract. Head moduli ``sizes`` must be
+    positive (zero/negative moduli are clamped to 1 on-device so a malformed
+    declaration cannot trigger undefined remainder-by-zero).
+    """
     if tokens.ndim != 2 or tokens.shape[1] != 3 or tokens.dtype != torch.int64:
         raise ValueError("tokens must be int64 [tokens, 3]")
     if multipliers.numel() != 3 or offsets.numel() != NGRAM_HEADS or sizes.numel() != NGRAM_HEADS:
         raise ValueError("n-gram hash requires 3 multipliers and 16 offsets/sizes")
+    if type(pad_id) is not int or pad_id < 0:
+        raise ValueError("pad_id must be a non-negative integer token id")
     for name, tensor in (("multipliers", multipliers), ("offsets", offsets), ("sizes", sizes)):
         if tensor.dtype != torch.int64:
             raise TypeError(f"{name} must be int64")
@@ -140,12 +150,18 @@ def ngram_dequant(table: torch.Tensor, hashes: torch.Tensor, bias: torch.Tensor,
         raise TypeError("bias must be float16 [16, 96]")
     if not 0 <= row_start <= row_end <= table_rows or row_end > int(table.shape[0]):
         raise ValueError("row shard bounds exceed the table")
+    if table.device != hashes.device:
+        raise ValueError(
+            f"table ({table.device}) and hashes ({hashes.device}) must be on the same device"
+        )
+    if bias.device != table.device:
+        bias = bias.to(table.device)
     count = int(hashes.shape[0])
     out = torch.empty((count, NGRAM_HEADS * NGRAM_HEAD_DIM), dtype=torch.bfloat16, device=hashes.device)
     if count:
         _ngram_dequant_kernel[(count, NGRAM_HEADS)](
-            table.contiguous(), hashes.contiguous(), bias.to(table.device).contiguous(), out,
-            count, table_rows, ROWS=table_rows, SHARD_START=int(row_start), SHARD_END=int(row_end),
+            table.contiguous(), hashes.contiguous(), bias.contiguous(), out,
+            count, ROWS=table_rows, SHARD_START=int(row_start), SHARD_END=int(row_end),
             HEADS=NGRAM_HEADS, DIM=NGRAM_HEAD_DIM, DIM_PAD=128, WORDS=NGRAM_WORDS, WORDS_PAD=32,
             num_warps=2,
         )

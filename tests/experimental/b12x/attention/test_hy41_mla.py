@@ -24,7 +24,7 @@ def test_hy41_traits_and_query_head_dim():
         traits.infer_model_type(512, torch.float16, model_type=traits.ModelType.HY41)
     t = traits.make_unified_traits(traits.ModelType.HY41, traits.ComputeMode.BF16, traits.ScaleFormat.FP16_RECORD)
     assert (t.d_nope, t.d_rope, t.d_v) == (512, 64, 512)
-    assert t.kv_gmem_stride == 1152 and t.kv_smem_stride == 1152
+    assert t.kv_gmem_stride == 1152 and t.kv_smem_stride == 1168
     assert t.rope_gmem_offset == 1024 and t.rope_payload_bytes == 128
     assert t.num_scales == 0 and t.scale_format == traits.ScaleFormat.FP16_RECORD
     with pytest.raises(ValueError, match="FP16_RECORD"):
@@ -129,6 +129,7 @@ def test_hy41_latent_attention_parity_cpu_interpreter():
     result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--mla-case"], env=env,
                             text=True, capture_output=True, timeout=300)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "CASE_OK" in result.stdout
 
 
 def _kpool_case():
@@ -159,6 +160,7 @@ def test_hy41_kpool_parity_cpu_interpreter():
     result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--kpool-case"], env=env,
                             text=True, capture_output=True, timeout=300)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "CASE_OK" in result.stdout
 
 
 def test_hy41_select_compressed_indices_own_group_and_budget():
@@ -174,10 +176,14 @@ def test_hy41_select_compressed_indices_own_group_and_budget():
     assert idx[1, 8:12].tolist() == [4, -1, -1, -1]
     with pytest.raises(ValueError, match="topk must be divisible"):
         kpool.select_compressed_indices(scores, torch.tensor([1, 2]), topk=10, group_size=4)
+    with pytest.raises(ValueError, match="non-negative"):
+        kpool.select_compressed_indices(scores, torch.tensor([-1, 2]), topk=12, group_size=4)
 
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--mla-case":
         _mla_case()
+        print("CASE_OK", flush=True)
     elif len(sys.argv) > 1 and sys.argv[1] == "--kpool-case":
         _kpool_case()
+        print("CASE_OK", flush=True)

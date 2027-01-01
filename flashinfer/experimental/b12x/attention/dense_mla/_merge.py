@@ -15,7 +15,6 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled, pack_f32x2_to_bfloat2
-from b12x._lib.intrinsics.math import fmax_f32
 from b12x._lib.intrinsics.memory import (
     elem_offset_2d_i64,
     get_ptr_as_int64,

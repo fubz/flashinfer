@@ -115,6 +115,7 @@ def hy41_latent_attention_kernel(
     SINK,         # float32 [heads]
     OUT,          # float32 [rows, heads, 512]
     heads,
+    num_slots,
     sm_scale,
     HAS_SINK: tl.constexpr,
     D_KV: tl.constexpr,
@@ -129,18 +130,17 @@ def hy41_latent_attention_kernel(
     q_rope = tl.load(Q_ROPE + (row * heads + head) * D_ROPE + d_rope).to(tl.float32)
     length = tl.load(LENGTHS + row).to(tl.int32)
     length = tl.minimum(tl.maximum(length, 0), TOPK_STRIDE)
-    m = tl.zeros((), dtype=tl.float32)
     if HAS_SINK:
-        m = tl.load(SINK + head).to(tl.float32)
+        sink = tl.load(SINK + head).to(tl.float32)
+        m = sink
+        l = tl.exp(sink - m) + tl.where(length > 0, 0.0, 1.0)
     else:
         m = tl.where(length > 0, -1.0e30, 0.0)
-    l = tl.where(length > 0, 0.0, 1.0)
-    if HAS_SINK:
-        l = tl.exp(tl.load(SINK + head).to(tl.float32) - m) + tl.where(length > 0, 0.0, 1.0)
+        l = tl.where(length > 0, 0.0, 1.0)
     acc = tl.zeros((D_KV,), dtype=tl.float32)
     for i in range(0, length):
         slot = tl.load(INDICES + row * TOPK_STRIDE + i).to(tl.int64)
-        if slot >= 0:
+        if (slot >= 0) and (slot < num_slots):
             lat = tl.load(KV_LATENT + slot * D_KV + d_kv).to(tl.float32)
             rope = tl.load(KV_ROPE + slot * D_ROPE + d_rope).to(tl.float32)
             score = (tl.sum(q_abs * lat, axis=0) + tl.sum(q_rope * rope, axis=0)) * sm_scale
@@ -196,7 +196,7 @@ def hy41_latent_attention(
             q_abs.contiguous(), q_rope.contiguous(), kv_latent.contiguous(), kv_rope.contiguous(),
             indices.contiguous(), int(indices.shape[1]), lengths.contiguous(),
             sink.contiguous() if sink is not None else q_abs,
-            out, heads, float(sm_scale), HAS_SINK=sink is not None,
+            out, heads, int(kv_latent.shape[0]), float(sm_scale), HAS_SINK=sink is not None,
             D_KV=KV_LORA_RANK, D_ROPE=QK_ROPE_HEAD_DIM, num_warps=4,
         )
     return out
@@ -216,9 +216,13 @@ def hy41_latent_attention_reference(
     """Pure-torch oracle for ``hy41_latent_attention``."""
     rows, heads = int(q_abs.shape[0]), int(q_abs.shape[1])
     out = torch.zeros((rows, heads, KV_LORA_RANK), dtype=torch.float32, device=q_abs.device)
+    num_slots = int(kv_latent.shape[0])
+    topk_width = int(indices.shape[1])
     for row in range(rows):
-        limit = int(lengths[row].item())
-        slots = [int(s) for s in indices[row, :limit].tolist() if int(s) >= 0]
+        limit = max(0, min(int(lengths[row].item()), topk_width))
+        slots = [
+            int(s) for s in indices[row, :limit].tolist() if 0 <= int(s) < num_slots
+        ]
         for head in range(heads):
             if not slots:
                 if sink is not None:

@@ -20,9 +20,7 @@ from b12x.attention.dense_mla._layout import make_smem_layout
 from b12x.attention.dense_mla._preparation import (
     _canonical_invocation,
     _validate_abi,
-    invocation_from_tensors,
 )
-from b12x.attention.dense_mla._scratch import plan_dense_mla_scratch
 from b12x.attention.dense_mla._tuning import DenseMlaQuery, TUNING
 
 HEADS = 32
@@ -335,9 +333,17 @@ def test_hy41_compile_query_and_compile_dense_mla_sink(monkeypatch, tmp_path, si
     monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(tmp_path))
     b12x_comp.clear_compile_cache()
     clear_options_cache()
+    # Keep the scratch SM-count lookup order-independent: a cold process has
+    # no active green context and _num_sm_cache is populated from device props.
+    monkeypatch.setattr(
+        "b12x.attention.dense_mla._scratch.get_active_sm_count",
+        lambda _dev: 188,
+    )
     monkeypatch.setattr(
         torch.cuda, "get_device_properties",
-        lambda _dev: SimpleNamespace(shared_memory_per_block_optin=101_376),
+        lambda _dev: SimpleNamespace(
+            shared_memory_per_block_optin=101_376, multi_processor_count=188
+        ),
     )
 
     caps = _caps(

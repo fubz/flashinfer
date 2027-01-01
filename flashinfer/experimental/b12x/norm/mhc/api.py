@@ -91,14 +91,6 @@ from ._combine_norm_prep import (
     plan_combine_norm_mxfp8,
     run_combine_norm_mxfp8,
 )
-from ._ihc import (
-    IHC_HEAD_MIXES as IHC_HEAD_MIXES,
-    IHC_MIXES as IHC_MIXES,
-    IHC_MULT as IHC_MULT,
-    ihc_apply as ihc_apply,
-    ihc_head_collapse as ihc_head_collapse,
-    ihc_mix as ihc_mix,
-)
 from ._fused_mhc_combine_norm_mxfp8 import (
     FusedMhcCombineNormMxfp8Kernel,
     clear_fused_mhc_combine_norm_mxfp8_cache,
@@ -140,6 +132,30 @@ def clear_caches() -> None:
 def is_supported(device=None) -> bool:
     """True on SM120/SM121 with nvidia-cutlass-dsl >= 4.6.0."""
     return default_is_supported(device, requires=META.requires)
+
+
+# The pre-only iHC operators are Triton kernels; resolve them lazily so pure
+# CuTe mHC (and `mhc.is_supported()` without Triton) stays importable.
+_IHC_ENTRY_POINTS = frozenset(
+    {
+        "IHC_HEAD_MIXES",
+        "IHC_MIXES",
+        "IHC_MULT",
+        "ihc_apply",
+        "ihc_head_collapse",
+        "ihc_mix",
+    }
+)
+
+
+def __getattr__(name: str):
+    if name in _IHC_ENTRY_POINTS:
+        from . import _ihc
+
+        value = getattr(_ihc, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = list(META.entry_points)

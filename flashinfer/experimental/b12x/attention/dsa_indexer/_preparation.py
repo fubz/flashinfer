@@ -606,7 +606,6 @@ def _query(caps, invocation):
         reserve_sms=caps.reserve_sms,
         active_sm_count=active_sm_count,
         max_kv_len=int(getattr(caps, "max_kv_len", 0) or 0),
-        index_kpool=int(getattr(caps, "index_kpool", 1)),
         operands=operands,
     )
 

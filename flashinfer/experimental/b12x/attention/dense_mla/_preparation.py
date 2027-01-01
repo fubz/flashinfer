@@ -129,9 +129,7 @@ def invocation_from_descriptors(
             or int(fields["alignment"]) <= 0
         ):
             raise ValueError(f"dense MLA {name} ABI descriptor is invalid")
-        if name == "attention_sink_bias":
-            pass
-        elif name in ("kv_scale", "q_scale"):
+        if name in ("kv_scale", "q_scale"):
             if not _is_scalar_shape(shape, strides):
                 raise ValueError(
                     f"dense MLA {name} ABI must be a float32 scalar or one-element view"

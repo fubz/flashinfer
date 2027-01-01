@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from b12x.norm import mhc
-from b12x.norm.mhc import _ihc, _impl, _kernels, _tuning
+from b12x.norm.mhc import _ihc, _impl, _kernels
 from b12x.norm.mhc._tuning import MhcQuery, TUNING
 from b12x.preparation import DeviceIdentity, FrozenMapping
 
@@ -97,6 +97,53 @@ def _ihc_case():
     flat = x.flatten(1).float()
     hm = flat @ hfn.t() * torch.rsqrt(flat.square().mean(-1, keepdim=True) + 1e-5)
     torch.testing.assert_close(hg, torch.sigmoid(hm * hscale[0] + hbase) + 1e-6, rtol=0, atol=1e-6)
+
+
+def test_mhc_hidden3072_specialization_compiles_offline_sm120(monkeypatch, tmp_path):
+    """The newly admitted production hidden3072 mHC route compiles on sm_120a (CPU-only)."""
+    pytest.importorskip("cutlass")
+    cuda_drv = pytest.importorskip("cuda.bindings.driver")
+    from types import SimpleNamespace
+
+    from b12x.norm.mhc import _fused_tf32, _preparation
+    from b12x.preparation import DeviceIdentity, FrozenMapping
+
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
+    monkeypatch.setattr(_fused_tf32, "current_cuda_stream", lambda: cuda_drv.CUstream(0))
+    monkeypatch.setattr(_kernels, "current_cuda_stream", lambda: cuda_drv.CUstream(0))
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties",
+        lambda _dev: SimpleNamespace(
+            shared_memory_per_block_optin=101_376, multi_processor_count=188
+        ),
+    )
+    _preparation._compile_mhc.cache_clear()
+    try:
+        caps = mhc.Caps(device="cpu", max_tokens=16, hidden_size=3072)
+        plan = mhc.plan(caps, invocation=FrozenMapping({
+            "operation": "pre", "output_mode": "provided", "expanded_residual": True,
+            "lagged_mix": False, "rms_eps": 1e-5, "hc_eps": 1e-6, "sinkhorn_iters": 20,
+        }))
+        query = plan.query
+        config = TUNING.default_config(query, SM120)
+        native = _preparation._lower_native(
+            query, config, SimpleNamespace(identity=SM120)
+        )
+        programs = _preparation.compile_mhc(
+            TUNING.encode_query(query),
+            config.to_dict(),
+            _preparation._native_payload(native),
+            0,
+        )
+        names = {
+            program.name
+            for carrier in programs.values()
+            for program in getattr(carrier, "__b12x_programs__", ())
+        }
+        assert any("hidden3072" in name for name in names), names
+    finally:
+        _preparation._compile_mhc.cache_clear()
 
 
 def test_ihc_triton_parity_cpu_interpreter():

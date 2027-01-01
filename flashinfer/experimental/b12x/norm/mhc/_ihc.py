@@ -229,6 +229,8 @@ def ihc_apply(x: torch.Tensor, gates: torch.Tensor, out: torch.Tensor | None = N
     """Collapse ``x`` with the first four gate columns into BF16 ``[tokens, hidden]``."""
     if x.ndim != 3 or x.shape[1] != IHC_MULT:
         raise ValueError(f"x must be [tokens, 4, hidden], got {tuple(x.shape)}")
+    if not x.is_contiguous():
+        raise ValueError("x must be contiguous")
     tokens, _, hidden = (int(v) for v in x.shape)
     if gates.ndim != 2 or gates.shape[0] != tokens or gates.shape[1] < IHC_MULT:
         raise ValueError("gates must be [tokens, >=4]")
@@ -236,10 +238,20 @@ def ihc_apply(x: torch.Tensor, gates: torch.Tensor, out: torch.Tensor | None = N
         raise TypeError("gates must be FP32")
     if gates.stride(0) != gates.shape[1] or not gates.is_contiguous():
         raise ValueError("gates must be contiguous")
+    if gates.device != x.device:
+        raise ValueError(
+            f"gates ({gates.device}) and x ({x.device}) must be on the same device"
+        )
     if out is None:
         out = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=x.device)
     elif tuple(out.shape) != (tokens, hidden) or out.dtype != torch.bfloat16:
         raise ValueError("out must be BF16 [tokens, hidden]")
+    elif not out.is_contiguous():
+        raise ValueError("out must be contiguous")
+    elif out.device != x.device:
+        raise ValueError(
+            f"out ({out.device}) and x ({x.device}) must be on the same device"
+        )
     bh = min(1024, triton.next_power_of_2(hidden))
     if tokens:
         _ihc_apply_kernel[(tokens, triton.cdiv(hidden, bh))](
@@ -251,5 +263,4 @@ def ihc_apply(x: torch.Tensor, gates: torch.Tensor, out: torch.Tensor | None = N
 def ihc_head_collapse(x: torch.Tensor, fn: torch.Tensor, scale: torch.Tensor,
                       base: torch.Tensor, *, hc_eps: float):
     """Return the four ``hc_head`` collapse weights ``[tokens, 4]``."""
-    gates = ihc_mix(x, fn, scale, base, rms_eps=1e-5, hc_eps=0.0, has_post=False)
-    return gates + hc_eps
+    return ihc_mix(x, fn, scale, base, rms_eps=1e-5, hc_eps=hc_eps, has_post=False)

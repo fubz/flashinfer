@@ -661,6 +661,7 @@ def pack_hy41_mla_cache_reference(
         )
     if kv_latent.shape[0] != kv_rope.shape[0]:
         raise ValueError("kv_latent and kv_rope must have the same token count")
+    hy41_page_nbytes(page_size)
     tokens = int(kv_latent.shape[0])
     min_pages = math.ceil(tokens / page_size) if tokens else 0
     if num_pages is None:
