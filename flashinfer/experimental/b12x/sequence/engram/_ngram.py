@@ -70,7 +70,6 @@ def _ngram_dequant_kernel(
     DIM: tl.constexpr,
     DIM_PAD: tl.constexpr,
     WORDS: tl.constexpr,
-    WORDS_PAD: tl.constexpr,
 ):
     """One program per (token, head): gather a ring, decode 96 MUL1 values, add bias."""
     t = tl.program_id(0).to(tl.int64)
@@ -80,24 +79,23 @@ def _ngram_dequant_kernel(
     dim_mask = i < DIM
     row = tl.load(HASHES + t * HEADS + head, mask=live, other=-1).to(tl.int64)
     local = live & (row >= SHARD_START) & (row < SHARD_END) & (row < ROWS)
-    # 25 int16 words per ring; read through a 32-wide vector.
-    w = tl.arange(0, WORDS_PAD)
-    words = tl.load(TABLE + row * WORDS + w, mask=local & (w < WORDS), other=0).to(tl.int64)
-    words = words & 0xFFFF
-    scale_bits = tl.sum(tl.where(w == 0, words, 0), axis=0).to(tl.uint16)
+    # Word 0 is the FP16 ring scale; words 1..24 are the tail-biting bitstream.
+    scale_bits = tl.load(TABLE + row * WORDS, mask=local, other=0).to(tl.uint16)
     scale = scale_bits.to(tl.float16, bitcast=True).to(tl.float32)
     # Tail-biting ring: element i stacks, as its 16-bit state, the 4-bit symbols
-    # at positions i, i-1, i-2, i-3 (m = 0..15 bits: pos = i - m // 4, bit m % 4).
+    # at positions i, i-1, i-2, i-3 (nibble j lands at bits j*4..j*4+3).  Each
+    # 4-bit symbol lies inside one 16-bit word, so this is four vector gathers
+    # instead of sixteen 32-wide broadcast-reductions over the whole ring (which
+    # materialised a (DIM_PAD, 32) int64 tensor per iteration).
     state = tl.zeros((DIM_PAD,), dtype=tl.int32)
-    for m in tl.static_range(16):
-        pos = i - (m // 4)
+    for j in tl.static_range(4):
+        pos = i - j
         pos = tl.where(pos < 0, pos + DIM, pos)
-        bit_index = pos * 4 + (m % 4)
-        stream_pos = (bit_index >> 4) + 1
-        bit_shift = bit_index & 15
-        word = tl.sum(tl.where(w[None, :] == stream_pos[:, None], words[None, :], 0), axis=1)
-        bit = (word >> bit_shift) & 1
-        state |= bit.to(tl.int32) << m
+        stream_pos = (pos >> 2) + 1
+        nibble_shift = (pos & 3) * 4
+        word = tl.load(TABLE + row * WORDS + stream_pos, mask=local & dim_mask, other=0).to(tl.uint32)
+        nibble = (word >> nibble_shift) & 0xF
+        state |= nibble.to(tl.int32) << (j * 4)
     prod = (state.to(tl.uint32) * tl.full((DIM_PAD,), NGRAM_MUL1, tl.uint32))
     bsum = ((prod & 0xFF) + ((prod >> 8) & 0xFF) + ((prod >> 16) & 0xFF) + ((prod >> 24) & 0xFF)).to(tl.float32)
     hval = bsum + 1024.0
@@ -162,7 +160,7 @@ def ngram_dequant(table: torch.Tensor, hashes: torch.Tensor, bias: torch.Tensor,
         _ngram_dequant_kernel[(count, NGRAM_HEADS)](
             table.contiguous(), hashes.contiguous(), bias.contiguous(), out,
             count, ROWS=table_rows, SHARD_START=int(row_start), SHARD_END=int(row_end),
-            HEADS=NGRAM_HEADS, DIM=NGRAM_HEAD_DIM, DIM_PAD=128, WORDS=NGRAM_WORDS, WORDS_PAD=32,
+            HEADS=NGRAM_HEADS, DIM=NGRAM_HEAD_DIM, DIM_PAD=128, WORDS=NGRAM_WORDS,
             num_warps=2,
         )
     return out

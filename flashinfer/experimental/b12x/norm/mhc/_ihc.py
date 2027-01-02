@@ -22,11 +22,13 @@ import torch
 import triton
 import triton.language as tl
 
+from ._alias import overlaps
+
 IHC_MULT = 4
 IHC_MIXES = 2 * IHC_MULT
 IHC_HEAD_MIXES = IHC_MULT
 IHC_MIX_SPLITS = 8
-IHC_MIX_PART_COLS = 16
+IHC_MIX_PART_COLS = 8  # power of two >= max MIXES (8)
 
 
 @triton.jit
@@ -203,12 +205,26 @@ def ihc_mix(x: torch.Tensor, fn: torch.Tensor, scale: torch.Tensor, base: torch.
         raise ValueError(f"scale must hold {2 if has_post else 1} entries")
     if base.numel() != mixes:
         raise ValueError(f"base must hold {mixes} entries")
+    for name, tensor in (("fn", fn), ("scale", scale), ("base", base)):
+        if tensor.device != x.device:
+            raise ValueError(
+                f"{name} ({tensor.device}) and x ({x.device}) must be on the same device"
+            )
     if not (x.is_contiguous() and fn.is_contiguous() and scale.is_contiguous() and base.is_contiguous()):
         raise ValueError("ihc operands must be contiguous")
     out = torch.empty((tokens, mixes), dtype=torch.float32, device=x.device)
     width = IHC_MULT * hidden
     bk = min(1024, triton.next_power_of_2(width))
     if tokens:
+        if tokens == 1:
+            # Decode: one token, one CTA, no split-K partials or merge launch.
+            _ihc_mix_kernel[(1,)](
+                x, fn, scale, base, out,
+                H=hidden, MIXES=mixes, MIX_BLOCK=IHC_MIX_PART_COLS, HAS_POST=has_post,
+                RMS_EPS=float(rms_eps), HC_EPS=float(hc_eps), MAGNITUDE=float(magnitude),
+                BK=bk, num_warps=4,
+            )
+            return out
         part = torch.empty((tokens, IHC_MIX_SPLITS, IHC_MIX_PART_COLS),
                            dtype=torch.float32, device=x.device)
         sq = torch.empty((tokens, IHC_MIX_SPLITS), dtype=torch.float32, device=x.device)
@@ -254,6 +270,8 @@ def ihc_apply(x: torch.Tensor, gates: torch.Tensor, out: torch.Tensor | None = N
         raise ValueError(
             f"out ({out.device}) and x ({x.device}) must be on the same device"
         )
+    if out is not None and (overlaps(x, out) or overlaps(gates, out)):
+        raise ValueError("out must not alias x or gates")
     bh = min(1024, triton.next_power_of_2(hidden))
     if tokens:
         _ihc_apply_kernel[(tokens, triton.cdiv(hidden, bh))](

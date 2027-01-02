@@ -100,15 +100,16 @@ def test_hy41_absorb_query_rejects_bad_shapes():
 
 def _mla_case():
     gen = torch.Generator().manual_seed(14)
+    # widths > 16 exercise the second BLOCK_T=16 KV tile and the partial tail
     rows, heads, slots = 3, 32, 40
     q_abs = torch.randn(rows, heads, 512, generator=gen) / 8
     q_rope = torch.randn(rows, heads, 64, generator=gen) / 8
     latent = (torch.randn(slots, 512, generator=gen) / 3).to(torch.float16)
     rope = (torch.randn(slots, 64, generator=gen) / 3).to(torch.float16)
-    indices = torch.full((rows, 7), -1, dtype=torch.int32)
+    indices = torch.full((rows, 20), -1, dtype=torch.int32)
     for row in range(rows):
-        indices[row, :5] = torch.randint(0, slots, (5,), generator=gen, dtype=torch.int32)
-    lengths = torch.tensor([5, 0, 5], dtype=torch.int32)
+        indices[row, :19] = torch.randint(0, slots, (19,), generator=gen, dtype=torch.int32)
+    lengths = torch.tensor([19, 0, 19], dtype=torch.int32)
     sink = torch.randn(heads, generator=gen)
     sm = 256 ** -0.5
     for use_sink in (True, False):
@@ -125,6 +126,8 @@ def _mla_case():
     assert torch.isfinite(out_sink).all()
 
 
+@pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") == "1",
+                    reason="offline PTX compilation is unavailable under TRITON_INTERPRET=1")
 def test_hy41_latent_attention_compiles_offline_sm120_both_sink_paths():
     """Both ``HAS_SINK`` paths must survive real Triton compilation.
 
@@ -175,7 +178,8 @@ def _kpool_case():
     assert (got0 - ref0).abs().max().item() < 1e-5
     q = torch.randn(3, 16, 128, generator=gen) / 4
     hw = kpool.scale_head_weights(torch.randn(3, 16, generator=gen) / 4)
-    k_groups = torch.randn(5, 128, generator=gen) / 4
+    # > 64 groups exercises the BLOCK_G=64 tiling and its partial tail store
+    k_groups = torch.randn(70, 128, generator=gen) / 4
     scores = kpool.compressed_indexer_scores(q, hw, k_groups)
     ref_scores = (hw[:, :, None] * torch.einsum("rhd,gd->rhg", q, k_groups).relu()).sum(1)
     assert (scores - ref_scores).abs().max().item() < 1e-6

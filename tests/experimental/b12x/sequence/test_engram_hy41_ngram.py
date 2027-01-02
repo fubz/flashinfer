@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 
 from b12x.sequence.engram import _ngram
@@ -85,6 +86,33 @@ def _dequant_case():
             row = hashes[t, h].item()
             if not 64 <= row < 128:
                 assert torch.count_nonzero(sharded[t, h * 96:(h + 1) * 96]) == 0
+
+
+@pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") == "1",
+                    reason="offline PTX compilation is unavailable under TRITON_INTERPRET=1")
+def test_ngram_dequant_compiles_offline_sm120():
+    """Real Triton compilation for ``_ngram_dequant_kernel`` (interpreter cannot catch spills)."""
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    src = ASTSource(
+        fn=_ngram._ngram_dequant_kernel,
+        signature={
+            "TABLE": "*i16", "HASHES": "*i64", "BIAS": "*fp16", "OUT": "*bf16",
+            "tokens": "i32",
+        },
+        constexprs=dict(
+            ROWS=256, SHARD_START=0, SHARD_END=256, HEADS=_ngram.NGRAM_HEADS,
+            DIM=_ngram.NGRAM_HEAD_DIM, DIM_PAD=128, WORDS=_ngram.NGRAM_WORDS,
+        ),
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", 120, 32))
+    ptx = compiled.asm.get("ptx", "")
+    assert ptx, "expected PTX"
+    # No local-memory spill: the pre-fix 16-iteration broadcast-reduction over the
+    # ring materialised a (DIM_PAD, 32) int64 tensor per iteration and spilled.
+    assert ".local" not in ptx, "expected no local-memory spill in _ngram_dequant_kernel"
 
 
 def test_ngram_dequant_parity_cpu_interpreter():

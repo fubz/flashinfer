@@ -138,7 +138,6 @@ def is_supported(device=None) -> bool:
 # CuTe mHC (and `mhc.is_supported()` without Triton) stays importable.
 _IHC_ENTRY_POINTS = frozenset(
     {
-        "IHC_HEAD_MIXES",
         "IHC_MIXES",
         "IHC_MULT",
         "ihc_apply",
@@ -150,6 +149,9 @@ _IHC_ENTRY_POINTS = frozenset(
 
 def __getattr__(name: str):
     if name in _IHC_ENTRY_POINTS:
+        from b12x._lib.gating import require_triton
+
+        require_triton("norm.mhc")
         from . import _ihc
 
         value = getattr(_ihc, name)
