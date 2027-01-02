@@ -51,10 +51,18 @@ def test_hy41_traits_and_query_head_dim():
             traits.ScaleFormat.FP16_RECORD,
             fp8_rope=True,
         )
+    with pytest.raises(ValueError, match="ComputeMode.BF16"):
+        traits.make_unified_traits(
+            traits.ModelType.HY41,
+            traits.ComputeMode.FP8,
+            traits.ScaleFormat.FP16_RECORD,
+        )
     assert (
         traits.resolve_unplanned_traits(256, torch.float16, 1152).model_type
         == traits.ModelType.HY41
     )
+    with pytest.raises(ValueError, match="FP16 cache record width"):
+        traits.resolve_unplanned_traits(256, torch.float16, 1168)
     with pytest.raises(ValueError, match="unsupported q_head_dim"):
         traits.infer_model_type(192, torch.float16)
 
@@ -223,11 +231,15 @@ def test_hy41_latent_attention_compiles_offline_sm120_both_sink_paths():
         compiled = triton.compile(
             src, target=GPUTarget("cuda", 120, 32), options={"num_warps": 8}
         )
-        # ~105 32-bit regs/thread at BLOCK_H=16 is inside SM120's 255-reg budget;
-        # assert the compiled PTX is spill-free so a future change cannot regress it.
+        # PTX-level no-spill check only: Triton must not emit a ``.local``
+        # allocation in the generated PTX. This does NOT certify the final cubin:
+        # ptxas may still spill at the SASS level (the SM121 cubin audit reports
+        # ~1.8 KiB stack / ~274 STL for this kernel at BLOCK_H=16, while numerics
+        # still pass). Register-budget tuning (maxnreg / tiling) is a follow-up
+        # if decode latency warrants it.
         ptx = compiled.asm.get("ptx", "")
         assert ptx, "expected PTX"
-        assert ".local" not in ptx, "expected no local-memory spill"
+        assert ".local" not in ptx, "expected no PTX-level local-memory allocation"
 
 
 def test_hy41_latent_attention_parity_cpu_interpreter():

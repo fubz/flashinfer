@@ -309,6 +309,11 @@ def make_unified_traits(
             raise ValueError(
                 "HY41 requires ScaleFormat.FP16_RECORD without per-token scales"
             )
+        if compute_mode != ComputeMode.BF16:
+            raise ValueError(
+                "HY41 requires ComputeMode.BF16 (FP16 records have no FP8 path); "
+                f"got compute_mode={compute_mode!r}"
+            )
         if fp8_rope is not None and bool(fp8_rope):
             raise ValueError("HY41 stores the FP16 RoPE key without FP8 re-encoding")
         # 576 FP16 values/token: 512 noPE latent + 64 RoPE. The 192+64 query
@@ -646,6 +651,12 @@ def resolve_unplanned_traits(
         latent_scale_per_token=bool(latent_scale_per_token),
         has_extra_cache=bool(has_extra_cache),
     )
+    if model_type == ModelType.HY41 and int(record_bytes) != int(traits.kv_gmem_stride):
+        raise ValueError(
+            "HY41 FP16 cache record width does not match its recipe: "
+            f"got {int(record_bytes)} bytes, expected "
+            f"{int(traits.kv_gmem_stride)}"
+        )
     if (
         model_type == ModelType.GLM_NEXT
         or (scale_format == ScaleFormat.NVFP4_E4M3 and model_type != ModelType.DSV41)
