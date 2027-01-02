@@ -225,9 +225,9 @@ def test_hy41_latent_attention_compiles_offline_sm120_both_sink_paths():
         )
         # ~105 32-bit regs/thread at BLOCK_H=16 is inside SM120's 255-reg budget;
         # assert the compiled PTX is spill-free so a future change cannot regress it.
-        assert ".local" not in compiled.asm.get("ptx", ""), (
-            "expected no local-memory spill"
-        )
+        ptx = compiled.asm.get("ptx", "")
+        assert ptx, "expected PTX"
+        assert ".local" not in ptx, "expected no local-memory spill"
 
 
 def test_hy41_latent_attention_parity_cpu_interpreter():
@@ -295,7 +295,7 @@ def test_hy41_compressed_scores_compiles_offline_sm120():
         constexprs=dict(HEADS=kpool.INDEX_HEADS, DIM=kpool.INDEX_HEAD_DIM, BLOCK_G=64),
     )
     compiled = triton.compile(
-        src, target=GPUTarget("cuda", 120, 32), options={"num_warps": 8}
+        src, target=GPUTarget("cuda", 120, 32), options={"num_warps": 4}
     )
     ptx = compiled.asm.get("ptx", "")
     assert ptx, "expected PTX"
