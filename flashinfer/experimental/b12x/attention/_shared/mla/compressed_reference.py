@@ -642,7 +642,11 @@ def hy41_page_nbytes(page_size: int) -> int:
 
 
 def pack_hy41_mla_cache_reference(
-    kv_latent: torch.Tensor, kv_rope: torch.Tensor, *, page_size: int, num_pages: int | None = None
+    kv_latent: torch.Tensor,
+    kv_rope: torch.Tensor,
+    *,
+    page_size: int,
+    num_pages: int | None = None,
 ) -> torch.Tensor:
     """Pack Hy4.1 FP16 latent rows into the flat ``[pages, page_size*1152]`` uint8 buffer.
 
@@ -673,7 +677,9 @@ def pack_hy41_mla_cache_reference(
     record = torch.cat((kv_latent.to(torch.float16), kv_rope.to(torch.float16)), dim=-1)
     record_bytes = record.contiguous().view(torch.uint8).view(tokens, HY41_RECORD_BYTES)
     cache = torch.zeros(
-        (num_pages, hy41_page_nbytes(page_size)), dtype=torch.uint8, device=kv_latent.device
+        (num_pages, hy41_page_nbytes(page_size)),
+        dtype=torch.uint8,
+        device=kv_latent.device,
     )
     if tokens:
         view = torch.as_strided(
@@ -701,7 +707,9 @@ def unpack_hy41_mla_cache_reference(
         raise ValueError("indices must be rank-1")
     idx = indices.to(torch.int64)
     if idx.numel() == 0:
-        empty = torch.empty((0, HY41_RECORD_DIM), dtype=torch.float16, device=kv_cache.device)
+        empty = torch.empty(
+            (0, HY41_RECORD_DIM), dtype=torch.float16, device=kv_cache.device
+        )
         return empty[:, :HY41_NOPE_DIM], empty[:, HY41_NOPE_DIM:]
     if bool((idx < 0).any()):
         raise ValueError("indices must be non-negative")

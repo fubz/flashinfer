@@ -53,12 +53,12 @@ __all__ = [
 
 @triton.jit
 def _gated_pool_kernel(
-    TOKEN_KEYS,   # float32 [tokens, 128] (token_key_projection + token_key_norm output)
-    VALUE_PROJ,   # float32 [128, 128]
-    GATE_PROJ,    # float32 [128, 128]
-    POSITION_BIAS,# float32 [kpool, 128]
+    TOKEN_KEYS,  # float32 [tokens, 128] (token_key_projection + token_key_norm output)
+    VALUE_PROJ,  # float32 [128, 128]
+    GATE_PROJ,  # float32 [128, 128]
+    POSITION_BIAS,  # float32 [kpool, 128]
     NORM_WEIGHT,  # float32 [128] or unused when HAS_NORM=False
-    OUT,          # float32 [groups, 128]
+    OUT,  # float32 [groups, 128]
     tokens,
     KPOOL: tl.constexpr,
     M_BLOCK: tl.constexpr,
@@ -140,15 +140,27 @@ def gated_pool_keys(
         raise ValueError(f"norm_weight must be [{INDEX_HEAD_DIM}]")
     tokens = int(token_keys.shape[0])
     groups = (tokens + kpool - 1) // kpool
-    out = torch.zeros((groups, INDEX_HEAD_DIM), dtype=torch.float32, device=token_keys.device)
+    out = torch.zeros(
+        (groups, INDEX_HEAD_DIM), dtype=torch.float32, device=token_keys.device
+    )
     if groups:
         _gated_pool_kernel[(groups,)](
-            token_keys.float().contiguous(), value_proj.float().contiguous(),
-            gate_proj.float().contiguous(), position_bias.float().contiguous(),
-            norm_weight.float().contiguous() if norm_weight is not None else position_bias,
-            out, tokens, KPOOL=kpool, M_BLOCK=max(16, triton.next_power_of_2(kpool)),
-            DIM=INDEX_HEAD_DIM, BK=32, EPS=float(eps),
-            HAS_NORM=norm_weight is not None, num_warps=8,
+            token_keys.float().contiguous(),
+            value_proj.float().contiguous(),
+            gate_proj.float().contiguous(),
+            position_bias.float().contiguous(),
+            norm_weight.float().contiguous()
+            if norm_weight is not None
+            else position_bias,
+            out,
+            tokens,
+            KPOOL=kpool,
+            M_BLOCK=max(16, triton.next_power_of_2(kpool)),
+            DIM=INDEX_HEAD_DIM,
+            BK=32,
+            EPS=float(eps),
+            HAS_NORM=norm_weight is not None,
+            num_warps=8,
         )
     return out
 
@@ -166,23 +178,29 @@ def gated_pool_keys_reference(
     """Pure-torch oracle for :func:`gated_pool_keys`."""
     tokens = int(token_keys.shape[0])
     groups = (tokens + kpool - 1) // kpool
-    padded = torch.zeros((groups * kpool, INDEX_HEAD_DIM), dtype=torch.float32, device=token_keys.device)
+    padded = torch.zeros(
+        (groups * kpool, INDEX_HEAD_DIM), dtype=torch.float32, device=token_keys.device
+    )
     padded[:tokens] = token_keys.float()
     grouped = padded.view(groups, kpool, INDEX_HEAD_DIM)
     values = grouped @ value_proj.float().t()
     gates = grouped @ gate_proj.float().t() + position_bias.float().unsqueeze(0)
     pooled = (values * gates.softmax(dim=1)).sum(dim=1)
     if norm_weight is not None:
-        pooled = pooled * torch.rsqrt(pooled.square().mean(-1, keepdim=True) + eps) * norm_weight.float()
+        pooled = (
+            pooled
+            * torch.rsqrt(pooled.square().mean(-1, keepdim=True) + eps)
+            * norm_weight.float()
+        )
     return pooled
 
 
 @triton.jit
 def _compressed_scores_kernel(
-    Q,            # float32 [rows, 16, 128]
-    WEIGHTS,      # float32 [rows, 16] = head_weight_projection * 16**-0.5 * 128**-0.5
-    K_GROUPS,     # float32 [groups, 128]
-    OUT,          # float32 [rows, groups]
+    Q,  # float32 [rows, 16, 128]
+    WEIGHTS,  # float32 [rows, 16] = head_weight_projection * 16**-0.5 * 128**-0.5
+    K_GROUPS,  # float32 [groups, 128]
+    OUT,  # float32 [rows, groups]
     groups,
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
@@ -231,15 +249,22 @@ def compressed_indexer_scores(
     if rows and groups:
         block_g = 64
         _compressed_scores_kernel[(rows, triton.cdiv(groups, block_g))](
-            q.float().contiguous(), head_weights.float().contiguous(), k_groups.float().contiguous(),
-            out, groups, HEADS=INDEX_HEADS, DIM=INDEX_HEAD_DIM, BLOCK_G=block_g, num_warps=4,
+            q.float().contiguous(),
+            head_weights.float().contiguous(),
+            k_groups.float().contiguous(),
+            out,
+            groups,
+            HEADS=INDEX_HEADS,
+            DIM=INDEX_HEAD_DIM,
+            BLOCK_G=block_g,
+            num_warps=4,
         )
     return out
 
 
 def scale_head_weights(head_weight_projection: torch.Tensor) -> torch.Tensor:
     """Apply the reference's ``n_heads**-0.5 * head_dim**-0.5`` weight scaling."""
-    return head_weight_projection.float() * (INDEX_HEADS ** -0.5) * (INDEX_HEAD_DIM ** -0.5)
+    return head_weight_projection.float() * (INDEX_HEADS**-0.5) * (INDEX_HEAD_DIM**-0.5)
 
 
 def select_compressed_indices(
@@ -299,7 +324,9 @@ def select_compressed_indices(
         stop = min(start + chunk_rows, rows)
         n = stop - start
         visible = g_idx[None, :] < own_group[start:stop, None]
-        masked = scores[start:stop].to(torch.float32).masked_fill(~visible, float("-inf"))
+        masked = (
+            scores[start:stop].to(torch.float32).masked_fill(~visible, float("-inf"))
+        )
 
         prior_part = torch.full((n, prior_budget), -1, dtype=torch.int64, device=device)
         if k_prior > 0:
@@ -313,8 +340,12 @@ def select_compressed_indices(
             key = key.sort(dim=-1).values
             key_valid = key < groups
             expanded = key[:, :, None] * group_size + offsets[None, None, :]
-            expanded = torch.where(key_valid[:, :, None], expanded, torch.full_like(expanded, -1))
-            prior_part[:, : k_prior * group_size] = expanded.reshape(n, k_prior * group_size)
+            expanded = torch.where(
+                key_valid[:, :, None], expanded, torch.full_like(expanded, -1)
+            )
+            prior_part[:, : k_prior * group_size] = expanded.reshape(
+                n, k_prior * group_size
+            )
 
         result[start:stop, :prior_budget] = prior_part
         own_tokens = own_group[start:stop, None] * group_size + offsets[None, :]

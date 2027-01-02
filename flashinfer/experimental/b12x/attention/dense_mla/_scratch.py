@@ -1404,9 +1404,7 @@ def _validate_binding(
         raise ValueError("BF16 dense MLA does not accept quantization scales")
     attn_sink_bias_raw: torch.Tensor | None = None
     if attention_sink_bias is not None:
-        attn_sink_bias_raw = _require_tensor(
-            "attention_sink_bias", attention_sink_bias
-        )
+        attn_sink_bias_raw = _require_tensor("attention_sink_bias", attention_sink_bias)
         if not scratch.attention_sink:
             raise ValueError(
                 "dense MLA plan does not declare an attention sink; "

@@ -74,8 +74,11 @@ def test_hy41_bf16_record_caps_and_layout():
     # fails closed for unsupported pairs.
     assert _caps(head_dim=576, v_head_dim=512).v_head_dim == VALUE_DIM
     wide = _caps(
-        head_dim=1088, v_head_dim=1024, physical_record_width=1088,
-        max_page_table_width=WINDOW, num_cache_pages=WINDOW,
+        head_dim=1088,
+        v_head_dim=1024,
+        physical_record_width=1088,
+        max_page_table_width=WINDOW,
+        num_cache_pages=WINDOW,
         kv_dtype=torch.float8_e4m3fn,
     )
     assert wide.head_dim == 1088
@@ -130,9 +133,7 @@ def _operands(rows: int, kv_len: int, sink: bool):
     page_table = torch.arange(kv_len, dtype=torch.int32).view(1, kv_len)
     cache_seqlens = torch.tensor([kv_len], dtype=torch.int32)
     cu_seqlens_q = torch.arange(rows + 1, dtype=torch.int32)
-    sink_bias = (
-        torch.randn(HEADS, dtype=torch.float32) if sink else None
-    )
+    sink_bias = torch.randn(HEADS, dtype=torch.float32) if sink else None
     return dict(
         q=q,
         kv_cache=cache,
@@ -157,13 +158,22 @@ def _state(caps, max_splits: int = 1):
 
 
 def test_hy41_bind_requires_and_validates_sink():
-    caps = _caps(mode="extend", attention_sink=True, max_total_q=4, max_batch=1,
-                 max_cache_tokens=8, max_page_table_width=8, num_cache_pages=8)
+    caps = _caps(
+        mode="extend",
+        attention_sink=True,
+        max_total_q=4,
+        max_batch=1,
+        max_cache_tokens=8,
+        max_page_table_width=8,
+        num_cache_pages=8,
+    )
     state, scratch = _state(caps)
     ops = _operands(4, 8, sink=True)
     ops["cu_seqlens_q"] = torch.tensor([0, 4], dtype=torch.int32)
     binding = state.bind(scratch=scratch, **ops, sm_scale=SM_SCALE)
-    assert binding.attention_sink_bias.data_ptr() == ops["attention_sink_bias"].data_ptr()
+    assert (
+        binding.attention_sink_bias.data_ptr() == ops["attention_sink_bias"].data_ptr()
+    )
     torch.testing.assert_close(
         binding.attention_sink_bias, ops["attention_sink_bias"], rtol=0, atol=0
     )
@@ -184,9 +194,15 @@ def test_hy41_bind_requires_and_validates_sink():
         state.bind(scratch=scratch, **wrong_shape, sm_scale=SM_SCALE)
 
     # A plan without a sink rejects an unexpected sink operand.
-    plain_caps = _caps(mode="extend", attention_sink=False, max_total_q=4,
-                       max_batch=1, max_cache_tokens=8, max_page_table_width=8,
-                       num_cache_pages=8)
+    plain_caps = _caps(
+        mode="extend",
+        attention_sink=False,
+        max_total_q=4,
+        max_batch=1,
+        max_cache_tokens=8,
+        max_page_table_width=8,
+        num_cache_pages=8,
+    )
     plain_state, plain_scratch = _state(plain_caps)
     with pytest.raises(ValueError, match="attention_sink_bias ABI presence"):
         plain_state.bind(scratch=plain_scratch, **ops, sm_scale=SM_SCALE)
@@ -256,12 +272,20 @@ def test_reference_window_and_sink_arithmetic():
         probs = torch.softmax(all_logits, dim=1)[:, :-1]
         expected_out[row] = probs @ key[:, :VALUE_DIM]
         expected_lse[row] = torch.logsumexp(all_logits, dim=1)
-    torch.testing.assert_close(out.float(), expected_out.to(torch.bfloat16).float(), rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(
+        out.float(), expected_out.to(torch.bfloat16).float(), rtol=2e-2, atol=2e-2
+    )
     torch.testing.assert_close(lse, expected_lse, rtol=2e-5, atol=2e-5)
 
     # Without a sink the reference is the plain windowed causal softmax.
     out_nosink, lse_nosink = dense_mla.reference(
-        q, cache, page_table, cache_seqlens, cu_seqlens_q, sm_scale=SM_SCALE, window_size=4
+        q,
+        cache,
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        sm_scale=SM_SCALE,
+        window_size=4,
     )
     for row in range(rows):
         key = records[max(0, row - 3) : row + 1]
@@ -305,12 +329,20 @@ def test_reference_rejects_bad_sink():
     cu_seqlens_q = torch.tensor([0, 1], dtype=torch.int32)
     with pytest.raises(TypeError, match="float32"):
         dense_mla.reference(
-            q, cache, page_table, cache_seqlens, cu_seqlens_q,
+            q,
+            cache,
+            page_table,
+            cache_seqlens,
+            cu_seqlens_q,
             attention_sink_bias=torch.zeros(HEADS, dtype=torch.bfloat16),
         )
     with pytest.raises(ValueError, match="one logit per query head"):
         dense_mla.reference(
-            q, cache, page_table, cache_seqlens, cu_seqlens_q,
+            q,
+            cache,
+            page_table,
+            cache_seqlens,
+            cu_seqlens_q,
             attention_sink_bias=torch.zeros(HEADS - 1, dtype=torch.float32),
         )
 
@@ -340,7 +372,8 @@ def test_hy41_compile_query_and_compile_dense_mla_sink(monkeypatch, tmp_path, si
         lambda _dev: 188,
     )
     monkeypatch.setattr(
-        torch.cuda, "get_device_properties",
+        torch.cuda,
+        "get_device_properties",
         lambda _dev: SimpleNamespace(
             shared_memory_per_block_optin=101_376, multi_processor_count=188
         ),
@@ -380,23 +413,43 @@ def test_hy41_scratch_caps_sink_mismatch_rejected():
     from b12x.attention.dense_mla._scratch import _scratch_matches_caps
     from b12x.attention.dense_mla._scratch import _dense_mla_scratch_layout
 
-    caps = _caps(mode="extend", attention_sink=True, max_total_q=4, max_batch=1,
-                 max_cache_tokens=8, max_page_table_width=8, num_cache_pages=8)
+    caps = _caps(
+        mode="extend",
+        attention_sink=True,
+        max_total_q=4,
+        max_batch=1,
+        max_cache_tokens=8,
+        max_page_table_width=8,
+        num_cache_pages=8,
+    )
     state, scratch_tensor = _state(caps)
     layout = _dense_mla_scratch_layout(caps, num_splits=1)
     ops = _operands(4, 8, sink=True)
     ops["cu_seqlens_q"] = torch.tensor([0, 4], dtype=torch.int32)
     binding = state.bind(scratch=scratch_tensor, **ops, sm_scale=SM_SCALE)
     assert _scratch_matches_caps(binding.scratch, caps, layout)
-    plain_caps = _caps(mode="extend", attention_sink=False, max_total_q=4,
-                       max_batch=1, max_cache_tokens=8, max_page_table_width=8,
-                       num_cache_pages=8)
+    plain_caps = _caps(
+        mode="extend",
+        attention_sink=False,
+        max_total_q=4,
+        max_batch=1,
+        max_cache_tokens=8,
+        max_page_table_width=8,
+        num_cache_pages=8,
+    )
     assert not _scratch_matches_caps(binding.scratch, plain_caps, layout)
 
 
 def test_hy41_bind_sink_autograd_and_alignment_contracts():
-    caps = _caps(mode="extend", attention_sink=True, max_total_q=4, max_batch=1,
-                 max_cache_tokens=8, max_page_table_width=8, num_cache_pages=8)
+    caps = _caps(
+        mode="extend",
+        attention_sink=True,
+        max_total_q=4,
+        max_batch=1,
+        max_cache_tokens=8,
+        max_page_table_width=8,
+        num_cache_pages=8,
+    )
     state, scratch = _state(caps)
     ops = _operands(4, 8, sink=True)
     ops["cu_seqlens_q"] = torch.tensor([0, 4], dtype=torch.int32)
@@ -404,17 +457,27 @@ def test_hy41_bind_sink_autograd_and_alignment_contracts():
     bad_grad = torch.randn(HEADS, dtype=torch.float32, requires_grad=True)
     with torch.enable_grad():
         with pytest.raises(RuntimeError, match="attention_sink_bias"):
-            state.bind(scratch=scratch, **dict(ops, attention_sink_bias=bad_grad),
-                       sm_scale=SM_SCALE)
+            state.bind(
+                scratch=scratch,
+                **dict(ops, attention_sink_bias=bad_grad),
+                sm_scale=SM_SCALE,
+            )
 
     with pytest.raises(TypeError, match="torch.Tensor"):
-        state.layout.bind(scratch=scratch, **dict(ops, attention_sink_bias=[0.0] * HEADS),
-                          sm_scale=SM_SCALE)
+        state.layout.bind(
+            scratch=scratch,
+            **dict(ops, attention_sink_bias=[0.0] * HEADS),
+            sm_scale=SM_SCALE,
+        )
 
     misaligned_buf = bytearray(HEADS * 4 + 8)
-    misaligned = torch.frombuffer(misaligned_buf, dtype=torch.float32, count=HEADS,
-                                  offset=2)
+    misaligned = torch.frombuffer(
+        misaligned_buf, dtype=torch.float32, count=HEADS, offset=2
+    )
     assert misaligned.data_ptr() % 4 != 0
     with pytest.raises(ValueError, match="4-byte aligned"):
-        state.layout.bind(scratch=scratch, **dict(ops, attention_sink_bias=misaligned),
-                          sm_scale=SM_SCALE)
+        state.layout.bind(
+            scratch=scratch,
+            **dict(ops, attention_sink_bias=misaligned),
+            sm_scale=SM_SCALE,
+        )

@@ -290,9 +290,7 @@ def test_dense_mla_merge_cs_streaming_gpu_parity_and_cudagraph(
             _to_cute(partial_lse, cutlass.Float32, align=4, dynamic_layout=True),
             _to_cute(out_t, cutlass.BFloat16, align=16, dynamic_layout=True),
             _to_cute(lse_t, cutlass.Float32, align=4, dynamic_layout=True),
-            _to_cute(
-                attn_sink, cutlass.Float32, align=4, dynamic_layout=True
-            ),
+            _to_cute(attn_sink, cutlass.Float32, align=4, dynamic_layout=True),
             Int32(active_splits),
             stream,
         )
@@ -388,9 +386,7 @@ def test_dense_mla_merge_cs_streaming_sass_and_resource_audit(
                 _to_cute(pl, cutlass.Float32, align=4, dynamic_layout=True),
                 _to_cute(out, cutlass.BFloat16, align=16, dynamic_layout=True),
                 _to_cute(fl, cutlass.Float32, align=4, dynamic_layout=True),
-                _to_cute(
-                    attn_sink, cutlass.Float32, align=4, dynamic_layout=True
-                ),
+                _to_cute(attn_sink, cutlass.Float32, align=4, dynamic_layout=True),
                 Int32(8),
                 stream,
             )

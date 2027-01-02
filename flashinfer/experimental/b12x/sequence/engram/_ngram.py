@@ -60,7 +60,7 @@ def _ngram_hash_kernel(
     tl.store(HASHES + t * HEADS + h, rem + offset, mask=live)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tokens", "rows", "shard_start", "shard_end"])
 def _ngram_dequant_kernel(
     TABLE,
     HASHES,
@@ -97,22 +97,37 @@ def _ngram_dequant_kernel(
         pos = tl.where(pos < 0, pos + DIM, pos)
         stream_pos = (pos >> 2) + 1
         nibble_shift = (pos & 3) * 4
-        word = tl.load(TABLE + row * WORDS + stream_pos, mask=local & dim_mask, other=0).to(tl.uint32)
+        word = tl.load(
+            TABLE + row * WORDS + stream_pos, mask=local & dim_mask, other=0
+        ).to(tl.uint32)
         nibble = (word >> nibble_shift) & 0xF
         state |= nibble.to(tl.int32) << (j * 4)
-    prod = (state.to(tl.uint32) * tl.full((DIM_PAD,), NGRAM_MUL1, tl.uint32))
-    bsum = ((prod & 0xFF) + ((prod >> 8) & 0xFF) + ((prod >> 16) & 0xFF) + ((prod >> 24) & 0xFF)).to(tl.float32)
+    prod = state.to(tl.uint32) * tl.full((DIM_PAD,), NGRAM_MUL1, tl.uint32)
+    bsum = (
+        (prod & 0xFF)
+        + ((prod >> 8) & 0xFF)
+        + ((prod >> 16) & 0xFF)
+        + ((prod >> 24) & 0xFF)
+    ).to(tl.float32)
     hval = bsum + 1024.0
     k_inv = tl.full((), 0x1EEE, tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
     k_bias = tl.full((), 0xC931, tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
     code = (hval * k_inv + k_bias).to(tl.float16).to(tl.float32)
     bias = tl.load(BIAS + head * DIM + i, mask=dim_mask, other=0.0).to(tl.float32)
     value = tl.where(local, code * scale + bias, 0.0)
-    tl.store(OUT + t * HEADS * DIM + head * DIM + i, value.to(tl.bfloat16), mask=dim_mask)
+    tl.store(
+        OUT + t * HEADS * DIM + head * DIM + i, value.to(tl.bfloat16), mask=dim_mask
+    )
 
 
-def ngram_hash(tokens: torch.Tensor, multipliers: torch.Tensor, offsets: torch.Tensor,
-               sizes: torch.Tensor, *, pad_id: int) -> torch.Tensor:
+def ngram_hash(
+    tokens: torch.Tensor,
+    multipliers: torch.Tensor,
+    offsets: torch.Tensor,
+    sizes: torch.Tensor,
+    *,
+    pad_id: int,
+) -> torch.Tensor:
     """Return global table row ids ``[tokens, 16]`` for shifted token windows.
 
     ``pad_id`` is the padding token id written into ``tokens`` by the caller
@@ -124,29 +139,54 @@ def ngram_hash(tokens: torch.Tensor, multipliers: torch.Tensor, offsets: torch.T
     """
     if tokens.ndim != 2 or tokens.shape[1] != 3 or tokens.dtype != torch.int64:
         raise ValueError("tokens must be int64 [tokens, 3]")
-    if multipliers.numel() != 3 or offsets.numel() != NGRAM_HEADS or sizes.numel() != NGRAM_HEADS:
+    if (
+        multipliers.numel() != 3
+        or offsets.numel() != NGRAM_HEADS
+        or sizes.numel() != NGRAM_HEADS
+    ):
         raise ValueError("n-gram hash requires 3 multipliers and 16 offsets/sizes")
     if type(pad_id) is not int or pad_id < 0:
         raise ValueError("pad_id must be a non-negative integer token id")
-    for name, tensor in (("multipliers", multipliers), ("offsets", offsets), ("sizes", sizes)):
+    for name, tensor in (
+        ("multipliers", multipliers),
+        ("offsets", offsets),
+        ("sizes", sizes),
+    ):
         if tensor.dtype != torch.int64:
             raise TypeError(f"{name} must be int64")
     count = int(tokens.shape[0])
     out = torch.empty((count, NGRAM_HEADS), dtype=torch.int64, device=tokens.device)
     if count:
         _ngram_hash_kernel[(count,)](
-            tokens.contiguous(), multipliers.contiguous(), offsets.contiguous(), sizes.contiguous(), out,
-            count, HEADS=NGRAM_HEADS, num_warps=1,
+            tokens.contiguous(),
+            multipliers.contiguous(),
+            offsets.contiguous(),
+            sizes.contiguous(),
+            out,
+            count,
+            HEADS=NGRAM_HEADS,
+            num_warps=1,
         )
     return out
 
 
-def ngram_dequant(table: torch.Tensor, hashes: torch.Tensor, bias: torch.Tensor, *,
-                  row_start: int, row_end: int, table_rows: int) -> torch.Tensor:
+def ngram_dequant(
+    table: torch.Tensor,
+    hashes: torch.Tensor,
+    bias: torch.Tensor,
+    *,
+    row_start: int,
+    row_end: int,
+    table_rows: int,
+) -> torch.Tensor:
     """Decode ``[tokens, 16]`` row ids from a K=4 trellis table into BF16 ``[tokens, 1536]``."""
     if table.ndim != 2 or table.shape[1] != NGRAM_WORDS or table.dtype != torch.int16:
         raise ValueError("table must be int16 [rows, 25]")
-    if hashes.ndim != 2 or hashes.shape[1] != NGRAM_HEADS or hashes.dtype != torch.int64:
+    if (
+        hashes.ndim != 2
+        or hashes.shape[1] != NGRAM_HEADS
+        or hashes.dtype != torch.int64
+    ):
         raise ValueError("hashes must be int64 [tokens, 16]")
     if tuple(bias.shape) != (NGRAM_HEADS, NGRAM_HEAD_DIM):
         raise ValueError(f"bias must be [16, 96], got {tuple(bias.shape)}")
@@ -163,12 +203,25 @@ def ngram_dequant(table: torch.Tensor, hashes: torch.Tensor, bias: torch.Tensor,
             f"bias ({bias.device}) and table ({table.device}) must be on the same device"
         )
     count = int(hashes.shape[0])
-    out = torch.empty((count, NGRAM_HEADS * NGRAM_HEAD_DIM), dtype=torch.bfloat16, device=hashes.device)
+    out = torch.empty(
+        (count, NGRAM_HEADS * NGRAM_HEAD_DIM),
+        dtype=torch.bfloat16,
+        device=hashes.device,
+    )
     if count:
         _ngram_dequant_kernel[(count, NGRAM_HEADS)](
-            table.contiguous(), hashes.contiguous(), bias.contiguous(), out,
-            count, table_rows, int(row_start), int(row_end),
-            HEADS=NGRAM_HEADS, DIM=NGRAM_HEAD_DIM, DIM_PAD=128, WORDS=NGRAM_WORDS,
+            table.contiguous(),
+            hashes.contiguous(),
+            bias.contiguous(),
+            out,
+            count,
+            table_rows,
+            int(row_start),
+            int(row_end),
+            HEADS=NGRAM_HEADS,
+            DIM=NGRAM_HEAD_DIM,
+            DIM_PAD=128,
+            WORDS=NGRAM_WORDS,
             num_warps=2,
         )
     return out

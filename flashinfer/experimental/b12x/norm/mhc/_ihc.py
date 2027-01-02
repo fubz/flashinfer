@@ -183,8 +183,17 @@ def _ihc_apply_kernel(
     tl.store(OUT + token * H + offs, y.to(tl.bfloat16), mask=mask)
 
 
-def ihc_mix(x: torch.Tensor, fn: torch.Tensor, scale: torch.Tensor, base: torch.Tensor, *,
-            rms_eps: float, hc_eps: float, magnitude: float = 2.0, has_post: bool = True):
+def ihc_mix(
+    x: torch.Tensor,
+    fn: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    *,
+    rms_eps: float,
+    hc_eps: float,
+    magnitude: float = 2.0,
+    has_post: bool = True,
+):
     """Return per-token gates ``[tokens, 2*hc_mult]`` (pre then post) for four-stream ``x``.
 
     With ``has_post=False`` ``fn`` has ``hc_mult`` rows, ``scale`` one entry, and
@@ -198,8 +207,14 @@ def ihc_mix(x: torch.Tensor, fn: torch.Tensor, scale: torch.Tensor, base: torch.
     tokens, _, hidden = (int(v) for v in x.shape)
     mixes = IHC_MIXES if has_post else IHC_HEAD_MIXES
     if tuple(fn.shape) != (mixes, IHC_MULT * hidden):
-        raise ValueError(f"fn must be [{mixes}, {IHC_MULT * hidden}], got {tuple(fn.shape)}")
-    if fn.dtype != torch.float32 or scale.dtype != torch.float32 or base.dtype != torch.float32:
+        raise ValueError(
+            f"fn must be [{mixes}, {IHC_MULT * hidden}], got {tuple(fn.shape)}"
+        )
+    if (
+        fn.dtype != torch.float32
+        or scale.dtype != torch.float32
+        or base.dtype != torch.float32
+    ):
         raise TypeError("ihc fn, scale, and base must be FP32")
     if scale.numel() != (2 if has_post else 1):
         raise ValueError(f"scale must hold {2 if has_post else 1} entries")
@@ -210,7 +225,12 @@ def ihc_mix(x: torch.Tensor, fn: torch.Tensor, scale: torch.Tensor, base: torch.
             raise ValueError(
                 f"{name} ({tensor.device}) and x ({x.device}) must be on the same device"
             )
-    if not (x.is_contiguous() and fn.is_contiguous() and scale.is_contiguous() and base.is_contiguous()):
+    if not (
+        x.is_contiguous()
+        and fn.is_contiguous()
+        and scale.is_contiguous()
+        and base.is_contiguous()
+    ):
         raise ValueError("ihc operands must be contiguous")
     out = torch.empty((tokens, mixes), dtype=torch.float32, device=x.device)
     width = IHC_MULT * hidden
@@ -219,25 +239,54 @@ def ihc_mix(x: torch.Tensor, fn: torch.Tensor, scale: torch.Tensor, base: torch.
         if tokens == 1:
             # Decode: one token, one CTA, no split-K partials or merge launch.
             _ihc_mix_kernel[(1,)](
-                x, fn, scale, base, out,
-                H=hidden, MIXES=mixes, MIX_BLOCK=IHC_MIX_PART_COLS, HAS_POST=has_post,
-                RMS_EPS=float(rms_eps), HC_EPS=float(hc_eps), MAGNITUDE=float(magnitude),
-                BK=bk, num_warps=4,
+                x,
+                fn,
+                scale,
+                base,
+                out,
+                H=hidden,
+                MIXES=mixes,
+                MIX_BLOCK=IHC_MIX_PART_COLS,
+                HAS_POST=has_post,
+                RMS_EPS=float(rms_eps),
+                HC_EPS=float(hc_eps),
+                MAGNITUDE=float(magnitude),
+                BK=bk,
+                num_warps=4,
             )
             return out
-        part = torch.empty((tokens, IHC_MIX_SPLITS, IHC_MIX_PART_COLS),
-                           dtype=torch.float32, device=x.device)
+        part = torch.empty(
+            (tokens, IHC_MIX_SPLITS, IHC_MIX_PART_COLS),
+            dtype=torch.float32,
+            device=x.device,
+        )
         sq = torch.empty((tokens, IHC_MIX_SPLITS), dtype=torch.float32, device=x.device)
         _ihc_mix_splitk_kernel[(tokens, IHC_MIX_SPLITS)](
-            x, fn, part, sq,
-            H=hidden, MIXES=mixes, PART_COLS=IHC_MIX_PART_COLS,
-            SPLITS=IHC_MIX_SPLITS, BK=bk, num_warps=4,
+            x,
+            fn,
+            part,
+            sq,
+            H=hidden,
+            MIXES=mixes,
+            PART_COLS=IHC_MIX_PART_COLS,
+            SPLITS=IHC_MIX_SPLITS,
+            BK=bk,
+            num_warps=4,
         )
         _ihc_mix_merge_kernel[(tokens,)](
-            part, sq, scale, base, out,
-            H=hidden, MIXES=mixes, PART_COLS=IHC_MIX_PART_COLS,
-            SPLITS=IHC_MIX_SPLITS, HAS_POST=has_post,
-            RMS_EPS=float(rms_eps), HC_EPS=float(hc_eps), MAGNITUDE=float(magnitude),
+            part,
+            sq,
+            scale,
+            base,
+            out,
+            H=hidden,
+            MIXES=mixes,
+            PART_COLS=IHC_MIX_PART_COLS,
+            SPLITS=IHC_MIX_SPLITS,
+            HAS_POST=has_post,
+            RMS_EPS=float(rms_eps),
+            HC_EPS=float(hc_eps),
+            MAGNITUDE=float(magnitude),
             num_warps=1,
         )
     return out
@@ -276,12 +325,25 @@ def ihc_apply(x: torch.Tensor, gates: torch.Tensor, out: torch.Tensor | None = N
     bh = min(1024, triton.next_power_of_2(hidden))
     if tokens:
         _ihc_apply_kernel[(tokens, triton.cdiv(hidden, bh))](
-            x, gates, out, gates.shape[1], H=hidden, BH=bh, num_warps=4,
+            x,
+            gates,
+            out,
+            gates.shape[1],
+            H=hidden,
+            BH=bh,
+            num_warps=4,
         )
     return out
 
 
-def ihc_head_collapse(x: torch.Tensor, fn: torch.Tensor, scale: torch.Tensor,
-                      base: torch.Tensor, *, hc_eps: float, rms_eps: float = 1e-5):
+def ihc_head_collapse(
+    x: torch.Tensor,
+    fn: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    *,
+    hc_eps: float,
+    rms_eps: float = 1e-5,
+):
     """Return the four ``hc_head`` collapse weights ``[tokens, 4]`` (sigmoid + ``hc_eps``)."""
     return ihc_mix(x, fn, scale, base, rms_eps=rms_eps, hc_eps=hc_eps, has_post=False)

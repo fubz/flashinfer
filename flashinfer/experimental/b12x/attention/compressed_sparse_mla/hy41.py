@@ -3,8 +3,9 @@
 Import path (recipe helper, not in the package ``META.entry_points`` yet):
 ``from b12x.attention.compressed_sparse_mla import hy41``.  Public API:
 ``hy41_latent_attention``, ``hy41_latent_attention_reference``,
-``pack_hy41_mla_cache_reference``, ``absorb_query``, ``expand_value``,
-``apply_linear_gate``.
+``hy41_mla_reference``, ``pack_hy41_mla_cache_reference``,
+``unpack_hy41_mla_cache_reference``, ``hy41_page_nbytes``, ``absorb_query``,
+``expand_value``, ``apply_linear_gate`` (plus the geometry constants).
 
 Hy4.1-flash differs from DeepSeek V4.1 in three ways this module encodes:
 
@@ -76,7 +77,9 @@ __all__ = [
 ]
 
 
-def _kv_b_proj_parts(kv_b_proj: torch.Tensor, heads: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _kv_b_proj_parts(
+    kv_b_proj: torch.Tensor, heads: int
+) -> tuple[torch.Tensor, torch.Tensor]:
     expected = heads * (QK_NOPE_HEAD_DIM + V_HEAD_DIM)
     if kv_b_proj.shape != (expected, KV_LORA_RANK):
         raise ValueError(
@@ -112,15 +115,15 @@ def apply_linear_gate(attn_output: torch.Tensor, gate: torch.Tensor) -> torch.Te
 
 @triton.jit
 def hy41_latent_attention_kernel(
-    Q_ABS,        # float32 [rows, heads, 512]
-    Q_ROPE,       # float32 [rows, heads, 64]
-    KV_LATENT,    # float16 [slots, 512]
-    KV_ROPE,      # float16 [slots, 64]
-    INDICES,      # int32 [rows, topk] physical slot ids, -1 padding
+    Q_ABS,  # float32 [rows, heads, 512]
+    Q_ROPE,  # float32 [rows, heads, 64]
+    KV_LATENT,  # float16 [slots, 512]
+    KV_ROPE,  # float16 [slots, 64]
+    INDICES,  # int32 [rows, topk] physical slot ids, -1 padding
     TOPK_STRIDE,  # int32 topk row width
-    LENGTHS,      # int32 [rows]
-    SINK,         # float32 [heads]
-    OUT,          # float32 [rows, heads, 512]
+    LENGTHS,  # int32 [rows]
+    SINK,  # float32 [heads]
+    OUT,  # float32 [rows, heads, 512]
     heads,
     num_slots,
     sm_scale,
@@ -144,11 +147,13 @@ def hy41_latent_attention_kernel(
     d_rope = tl.arange(0, D_ROPE)
     q_abs = tl.load(
         Q_ABS + (row * heads + h[:, None]) * D_KV + d_kv[None, :],
-        mask=h_mask[:, None], other=0.0,
+        mask=h_mask[:, None],
+        other=0.0,
     ).to(tl.float32)
     q_rope = tl.load(
         Q_ROPE + (row * heads + h[:, None]) * D_ROPE + d_rope[None, :],
-        mask=h_mask[:, None], other=0.0,
+        mask=h_mask[:, None],
+        other=0.0,
     ).to(tl.float32)
     length = tl.load(LENGTHS + row).to(tl.int32)
     length = tl.minimum(tl.maximum(length, 0), TOPK_STRIDE)
@@ -165,16 +170,20 @@ def hy41_latent_attention_kernel(
     for i0 in range(0, length, BLOCK_T):
         i = i0 + tl.arange(0, BLOCK_T)
         i_mask = i < length
-        slot = tl.load(INDICES + row * TOPK_STRIDE + i, mask=i_mask, other=-1).to(tl.int64)
+        slot = tl.load(INDICES + row * TOPK_STRIDE + i, mask=i_mask, other=-1).to(
+            tl.int64
+        )
         slot_valid = i_mask & (slot >= 0) & (slot < num_slots)
         slot_safe = tl.where(slot_valid, slot, 0)
         lat = tl.load(
             KV_LATENT + slot_safe[:, None] * D_KV + d_kv[None, :],
-            mask=slot_valid[:, None], other=0.0,
+            mask=slot_valid[:, None],
+            other=0.0,
         ).to(tl.float32)
         rope = tl.load(
             KV_ROPE + slot_safe[:, None] * D_ROPE + d_rope[None, :],
-            mask=slot_valid[:, None], other=0.0,
+            mask=slot_valid[:, None],
+            other=0.0,
         ).to(tl.float32)
         scores = tl.dot(q_abs, tl.trans(lat), input_precision="ieee")
         scores += tl.dot(q_rope, tl.trans(rope), input_precision="ieee")
@@ -188,7 +197,8 @@ def hy41_latent_attention_kernel(
     out = acc / tl.where(l > 0, l, 1.0)[:, None]
     tl.store(
         OUT + (row * heads + h[:, None]) * D_KV + d_kv[None, :],
-        out, mask=h_mask[:, None],
+        out,
+        mask=h_mask[:, None],
     )
 
 
@@ -214,9 +224,17 @@ def hy41_latent_attention(
     rows, heads = int(q_abs.shape[0]), int(q_abs.shape[1])
     if tuple(q_rope.shape) != (rows, heads, QK_ROPE_HEAD_DIM):
         raise ValueError(f"q_rope must be [rows, heads, {QK_ROPE_HEAD_DIM}]")
-    if kv_latent.ndim != 2 or kv_latent.shape[1] != KV_LORA_RANK or kv_latent.dtype != torch.float16:
+    if (
+        kv_latent.ndim != 2
+        or kv_latent.shape[1] != KV_LORA_RANK
+        or kv_latent.dtype != torch.float16
+    ):
         raise ValueError("kv_latent must be float16 [slots, 512]")
-    if kv_rope.ndim != 2 or kv_rope.shape[1] != QK_ROPE_HEAD_DIM or kv_rope.dtype != torch.float16:
+    if (
+        kv_rope.ndim != 2
+        or kv_rope.shape[1] != QK_ROPE_HEAD_DIM
+        or kv_rope.dtype != torch.float16
+    ):
         raise ValueError("kv_rope must be float16 [slots, 64]")
     if int(kv_latent.shape[0]) != int(kv_rope.shape[0]):
         raise ValueError("kv_latent and kv_rope slot counts must match")
@@ -226,17 +244,33 @@ def hy41_latent_attention(
         raise ValueError("indices rows must match q_abs rows")
     if tuple(lengths.shape) != (rows,) or lengths.dtype != torch.int32:
         raise ValueError("lengths must be int32 [rows]")
-    if sink is not None and (tuple(sink.shape) != (heads,) or sink.dtype != torch.float32):
+    if sink is not None and (
+        tuple(sink.shape) != (heads,) or sink.dtype != torch.float32
+    ):
         raise ValueError("sink must be float32 [heads]")
-    out = torch.empty((rows, heads, KV_LORA_RANK), dtype=torch.float32, device=q_abs.device)
+    out = torch.empty(
+        (rows, heads, KV_LORA_RANK), dtype=torch.float32, device=q_abs.device
+    )
     if rows and heads:
         block_h = 16
         hy41_latent_attention_kernel[(rows, triton.cdiv(heads, block_h))](
-            q_abs.contiguous(), q_rope.contiguous(), kv_latent.contiguous(), kv_rope.contiguous(),
-            indices.contiguous(), int(indices.shape[1]), lengths.contiguous(),
+            q_abs.contiguous(),
+            q_rope.contiguous(),
+            kv_latent.contiguous(),
+            kv_rope.contiguous(),
+            indices.contiguous(),
+            int(indices.shape[1]),
+            lengths.contiguous(),
             sink.contiguous() if sink is not None else q_abs,
-            out, heads, int(kv_latent.shape[0]), float(sm_scale), HAS_SINK=sink is not None,
-            D_KV=KV_LORA_RANK, D_ROPE=QK_ROPE_HEAD_DIM, BLOCK_H=block_h, num_warps=8,
+            out,
+            heads,
+            int(kv_latent.shape[0]),
+            float(sm_scale),
+            HAS_SINK=sink is not None,
+            D_KV=KV_LORA_RANK,
+            D_ROPE=QK_ROPE_HEAD_DIM,
+            BLOCK_H=block_h,
+            num_warps=8,
         )
     return out
 
@@ -254,7 +288,9 @@ def hy41_latent_attention_reference(
 ) -> torch.Tensor:
     """Pure-torch oracle for ``hy41_latent_attention``."""
     rows, heads = int(q_abs.shape[0]), int(q_abs.shape[1])
-    out = torch.zeros((rows, heads, KV_LORA_RANK), dtype=torch.float32, device=q_abs.device)
+    out = torch.zeros(
+        (rows, heads, KV_LORA_RANK), dtype=torch.float32, device=q_abs.device
+    )
     num_slots = int(kv_latent.shape[0])
     topk_width = int(indices.shape[1])
     for row in range(rows):
@@ -270,7 +306,10 @@ def hy41_latent_attention_reference(
             idx = torch.tensor(slots, dtype=torch.int64, device=q_abs.device)
             lat = kv_latent[idx].float()
             rope = kv_rope[idx].float()
-            scores = (q_abs[row, head].float() @ lat.t() + q_rope[row, head].float() @ rope.t()) * sm_scale
+            scores = (
+                q_abs[row, head].float() @ lat.t()
+                + q_rope[row, head].float() @ rope.t()
+            ) * sm_scale
             if sink is not None:
                 allscores = torch.cat((scores, sink[head].float().view(1)), dim=0)
                 weights = torch.softmax(allscores, dim=0)[:-1]

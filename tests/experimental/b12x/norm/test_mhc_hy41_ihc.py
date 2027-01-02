@@ -18,14 +18,23 @@ from b12x.preparation import DeviceIdentity, FrozenMapping
 SM120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
 
 
-def _query(*, tokens: int, operation: str = "pre", lagged: bool = True,
-           norm: bool = False) -> MhcQuery:
+def _query(
+    *, tokens: int, operation: str = "pre", lagged: bool = True, norm: bool = False
+) -> MhcQuery:
     hidden = 3072
     return MhcQuery(
-        dtype="bfloat16", max_tokens=tokens, hidden_size=hidden, split_k=hidden * 4 // 256,
-        operation=operation, expanded_residual=(operation == "pre"), lagged_mix=lagged,
-        has_norm_weight=norm, rms_eps=1e-5, norm_eps=1e-5 if norm else 0.0,
-        sinkhorn_iters=20, smem_limit=99 << 10,
+        dtype="bfloat16",
+        max_tokens=tokens,
+        hidden_size=hidden,
+        split_k=hidden * 4 // 256,
+        operation=operation,
+        expanded_residual=(operation == "pre"),
+        lagged_mix=lagged,
+        has_norm_weight=norm,
+        rms_eps=1e-5,
+        norm_eps=1e-5 if norm else 0.0,
+        sinkhorn_iters=20,
+        smem_limit=99 << 10,
         controls=FrozenMapping({"B12X_AUTOTUNE_EFFORT": "off"}),
     )
 
@@ -40,8 +49,10 @@ def test_mhc_accepts_hidden_3072_geometry():
     assert _kernels._hidden_specialization_name(3072) == "hidden3072"
 
 
-@pytest.mark.parametrize("operation,lagged,norm", [("pre", True, False), ("post_pre", True, True),
-                                                    ("pre", False, False)])
+@pytest.mark.parametrize(
+    "operation,lagged,norm",
+    [("pre", True, False), ("post_pre", True, True), ("pre", False, False)],
+)
 @pytest.mark.parametrize("tokens", [1, 16, 256, 1024])
 def test_mhc_planning_for_hidden_3072(operation, lagged, norm, tokens):
     query = _query(tokens=tokens, operation=operation, lagged=lagged, norm=norm)
@@ -52,10 +63,20 @@ def test_mhc_planning_for_hidden_3072(operation, lagged, norm, tokens):
 
 def test_mhc_plan_accepts_hidden_3072_caps():
     caps = mhc.Caps(device="cpu", max_tokens=16, hidden_size=3072)
-    plan = mhc.plan(caps, invocation=FrozenMapping({
-        "operation": "pre", "output_mode": "provided", "expanded_residual": True,
-        "lagged_mix": True, "rms_eps": 1e-5, "hc_eps": 1e-6, "sinkhorn_iters": 20,
-    }))
+    plan = mhc.plan(
+        caps,
+        invocation=FrozenMapping(
+            {
+                "operation": "pre",
+                "output_mode": "provided",
+                "expanded_residual": True,
+                "lagged_mix": True,
+                "rms_eps": 1e-5,
+                "hc_eps": 1e-6,
+                "sinkhorn_iters": 20,
+            }
+        ),
+    )
     assert plan.query.hidden_size == 3072 and plan.query.split_k == 48
 
 
@@ -96,7 +117,9 @@ def _ihc_case():
     hg = _ihc.ihc_head_collapse(x, hfn, hscale, hbase, hc_eps=1e-6)
     flat = x.flatten(1).float()
     hm = flat @ hfn.t() * torch.rsqrt(flat.square().mean(-1, keepdim=True) + 1e-5)
-    torch.testing.assert_close(hg, torch.sigmoid(hm * hscale[0] + hbase) + 1e-6, rtol=0, atol=1e-6)
+    torch.testing.assert_close(
+        hg, torch.sigmoid(hm * hscale[0] + hbase) + 1e-6, rtol=0, atol=1e-6
+    )
 
 
 def test_mhc_hidden3072_specialization_compiles_offline_sm120(monkeypatch, tmp_path):
@@ -116,10 +139,13 @@ def test_mhc_hidden3072_specialization_compiles_offline_sm120(monkeypatch, tmp_p
     monkeypatch.setattr(b12x_compiler, "_OFFLINE_CUTE_NO_JIT", True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
-    monkeypatch.setattr(_fused_tf32, "current_cuda_stream", lambda: cuda_drv.CUstream(0))
+    monkeypatch.setattr(
+        _fused_tf32, "current_cuda_stream", lambda: cuda_drv.CUstream(0)
+    )
     monkeypatch.setattr(_kernels, "current_cuda_stream", lambda: cuda_drv.CUstream(0))
     monkeypatch.setattr(
-        torch.cuda, "get_device_properties",
+        torch.cuda,
+        "get_device_properties",
         lambda _dev: SimpleNamespace(
             shared_memory_per_block_optin=101_376, multi_processor_count=188
         ),
@@ -129,10 +155,20 @@ def test_mhc_hidden3072_specialization_compiles_offline_sm120(monkeypatch, tmp_p
     _preparation._compile_mhc.cache_clear()
     try:
         caps = mhc.Caps(device="cpu", max_tokens=16, hidden_size=3072)
-        plan = mhc.plan(caps, invocation=FrozenMapping({
-            "operation": "pre", "output_mode": "provided", "expanded_residual": True,
-            "lagged_mix": False, "rms_eps": 1e-5, "hc_eps": 1e-6, "sinkhorn_iters": 20,
-        }))
+        plan = mhc.plan(
+            caps,
+            invocation=FrozenMapping(
+                {
+                    "operation": "pre",
+                    "output_mode": "provided",
+                    "expanded_residual": True,
+                    "lagged_mix": False,
+                    "rms_eps": 1e-5,
+                    "hc_eps": 1e-6,
+                    "sinkhorn_iters": 20,
+                }
+            ),
+        )
         query = plan.query
         config = TUNING.default_config(query, SM120)
         native = _preparation._lower_native(
@@ -158,12 +194,15 @@ def test_mhc_hidden3072_specialization_compiles_offline_sm120(monkeypatch, tmp_p
 
 def test_ihc_triton_parity_cpu_interpreter():
     env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="")
-    result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--case"], env=env,
-                            text=True, capture_output=True, timeout=180)
+    result = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), "--case"],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=180,
+    )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "CASE_OK" in result.stdout
-
-
 
 
 def test_ihc_apply_rejects_aliased_out():
@@ -205,8 +244,14 @@ def test_ihc_mix_rejects_cross_device_operands():
     ):
         kwargs = {"fn": fn, "scale": scale, "base": base, **{name: replacement}}
         try:
-            _ihc.ihc_mix(x, kwargs["fn"], kwargs["scale"], kwargs["base"],
-                         rms_eps=1e-5, hc_eps=1e-6)
+            _ihc.ihc_mix(
+                x,
+                kwargs["fn"],
+                kwargs["scale"],
+                kwargs["base"],
+                rms_eps=1e-5,
+                hc_eps=1e-6,
+            )
         except ValueError as exc:
             assert "same device" in str(exc), (name, exc)
         else:
