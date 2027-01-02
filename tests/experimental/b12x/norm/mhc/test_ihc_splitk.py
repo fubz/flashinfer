@@ -99,13 +99,20 @@ def test_ihc_splitk_compile_offline():
     triton_compile(ASTSource(
         fn=_ihc._ihc_mix_splitk_kernel,
         signature={"X": "*bf16", "FN": "*fp32", "PART": "*fp32", "SQ": "*fp32"},
-        constexprs=dict(H=3072, MIXES=8, PART_COLS=16, SPLITS=8, BK=1024),
+        constexprs=dict(H=3072, MIXES=8, PART_COLS=8, SPLITS=8, BK=1024),
+    ), target=target)
+    triton_compile(ASTSource(
+        fn=_ihc._ihc_mix_kernel,
+        signature={"X": "*bf16", "FN": "*fp32", "SCALE": "*fp32", "BASE": "*fp32",
+                   "OUT": "*fp32"},
+        constexprs=dict(H=3072, MIXES=8, MIX_BLOCK=8, HAS_POST=True,
+                        RMS_EPS=1e-5, HC_EPS=1e-6, MAGNITUDE=2.0, BK=1024),
     ), target=target)
     triton_compile(ASTSource(
         fn=_ihc._ihc_mix_merge_kernel,
         signature={"PART": "*fp32", "SQ": "*fp32", "SCALE": "*fp32", "BASE": "*fp32",
                    "OUT": "*fp32"},
-        constexprs=dict(H=3072, MIXES=8, PART_COLS=16, SPLITS=8, HAS_POST=True,
+        constexprs=dict(H=3072, MIXES=8, PART_COLS=8, SPLITS=8, HAS_POST=True,
                         RMS_EPS=1e-5, HC_EPS=1e-6, MAGNITUDE=2.0),
     ), target=target)
 

@@ -167,3 +167,42 @@ def test_ihc_triton_parity_cpu_interpreter():
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--case":
     _ihc_case()
     print("CASE_OK", flush=True)
+
+
+def test_ihc_apply_rejects_aliased_out():
+    """An ``out`` that aliases ``x`` or ``gates`` would race across CTAs."""
+    import torch
+
+    from b12x.norm.mhc import _ihc
+
+    x = torch.randn(2, 4, 64, dtype=torch.bfloat16)
+    gates = torch.rand(2, 8, dtype=torch.float32)
+    # out aliasing x: a view into the same storage.
+    aliased = x.reshape(-1)[: 2 * 64].view(2, 64)
+    try:
+        _ihc.ihc_apply(x, gates, out=aliased)
+    except ValueError as exc:
+        assert "alias" in str(exc)
+    else:
+        raise AssertionError("expected ValueError for an out aliasing x")
+
+
+def test_ihc_mix_rejects_cross_device_operands():
+    """fn/scale/base must live on x's device (checked before allocation)."""
+    import torch
+
+    from b12x.norm.mhc import _ihc
+
+    x = torch.randn(2, 4, 64, dtype=torch.bfloat16)
+    fn = torch.randn(8, 256, dtype=torch.float32)
+    scale = torch.tensor([0.01, -0.02], dtype=torch.float32)
+    base = torch.randn(8, dtype=torch.float32)
+    if not torch.cuda.is_available():
+        pytest.skip("needs a second device to prove the cross-device check")
+    fn = fn.to("cuda")
+    try:
+        _ihc.ihc_mix(x, fn, scale, base, rms_eps=1e-5, hc_eps=1e-6)
+    except ValueError as exc:
+        assert "same device" in str(exc)
+    else:
+        raise AssertionError("expected ValueError for cross-device fn")

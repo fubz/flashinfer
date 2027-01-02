@@ -185,6 +185,26 @@ def _kpool_case():
     assert (scores - ref_scores).abs().max().item() < 1e-6
 
 
+@pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") == "1",
+                    reason="offline PTX compilation is unavailable under TRITON_INTERPRET=1")
+def test_hy41_compressed_scores_compiles_offline_sm120():
+    """Real Triton compilation for the tiled ``_compressed_scores_kernel``."""
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    src = ASTSource(
+        fn=kpool._compressed_scores_kernel,
+        signature={"Q": "*fp32", "WEIGHTS": "*fp32", "K_GROUPS": "*fp32", "OUT": "*fp32",
+                   "groups": "i32"},
+        constexprs=dict(HEADS=kpool.INDEX_HEADS, DIM=kpool.INDEX_HEAD_DIM, BLOCK_G=64),
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", 120, 32))
+    ptx = compiled.asm.get("ptx", "")
+    assert ptx, "expected PTX"
+    assert ".local" not in ptx, "expected no local-memory spill in _compressed_scores_kernel"
+
+
 def test_hy41_kpool_parity_cpu_interpreter():
     env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="")
     result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--kpool-case"], env=env,

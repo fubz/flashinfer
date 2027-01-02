@@ -270,8 +270,9 @@ def ihc_apply(x: torch.Tensor, gates: torch.Tensor, out: torch.Tensor | None = N
         raise ValueError(
             f"out ({out.device}) and x ({x.device}) must be on the same device"
         )
-    if out is not None and (overlaps(x, out) or overlaps(gates, out)):
-        raise ValueError("out must not alias x or gates")
+    else:
+        if overlaps(x, out) or overlaps(gates, out):
+            raise ValueError("out must not alias x or gates")
     bh = min(1024, triton.next_power_of_2(hidden))
     if tokens:
         _ihc_apply_kernel[(tokens, triton.cdiv(hidden, bh))](

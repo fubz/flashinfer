@@ -144,7 +144,9 @@ def ngram_dequant(table: torch.Tensor, hashes: torch.Tensor, bias: torch.Tensor,
         raise ValueError("table must be int16 [rows, 25]")
     if hashes.ndim != 2 or hashes.shape[1] != NGRAM_HEADS or hashes.dtype != torch.int64:
         raise ValueError("hashes must be int64 [tokens, 16]")
-    if tuple(bias.shape) != (NGRAM_HEADS, NGRAM_HEAD_DIM) or bias.dtype != torch.float16:
+    if tuple(bias.shape) != (NGRAM_HEADS, NGRAM_HEAD_DIM):
+        raise ValueError(f"bias must be [16, 96], got {tuple(bias.shape)}")
+    if bias.dtype != torch.float16:
         raise TypeError("bias must be float16 [16, 96]")
     if not 0 <= row_start <= row_end <= table_rows or row_end > int(table.shape[0]):
         raise ValueError("row shard bounds exceed the table")
@@ -153,7 +155,9 @@ def ngram_dequant(table: torch.Tensor, hashes: torch.Tensor, bias: torch.Tensor,
             f"table ({table.device}) and hashes ({hashes.device}) must be on the same device"
         )
     if bias.device != table.device:
-        bias = bias.to(table.device)
+        raise ValueError(
+            f"bias ({bias.device}) and table ({table.device}) must be on the same device"
+        )
     count = int(hashes.shape[0])
     out = torch.empty((count, NGRAM_HEADS * NGRAM_HEAD_DIM), dtype=torch.bfloat16, device=hashes.device)
     if count:
