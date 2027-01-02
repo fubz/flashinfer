@@ -22,7 +22,7 @@ group tokens.
 The Triton kernels run on CUDA and under ``TRITON_INTERPRET=1`` for CPU parity;
 paging of the pooled keys into the b12x index cache is recipe-side and not yet
 wired into the paged indexer. Every selection step is on-device (no host syncs)
-so it is CUDA-graph safe, and both launches stay on gridDim.x.
+so it is CUDA-graph safe.
 """
 
 from __future__ import annotations
@@ -186,23 +186,27 @@ def _compressed_scores_kernel(
     groups,
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
+    BLOCK_G: tl.constexpr = 64,
 ):
     """score[row, g] = sum_h weights[row, h] * relu(q[row, h] . k[g]).
 
-    Launched on a flat 1-D ``(rows * groups,)`` grid so no dimension can hit
-    the 65,535 ``gridDim.y`` limit (a 256K context has 65,536 groups).
+    One program scores ``BLOCK_G`` groups for one row, loading the
+    ``[HEADS, DIM]`` query and the ``HEADS`` weights once per CTA, on grid
+    ``(rows, cdiv(groups, BLOCK_G))`` (gridDim.y stays <= 1024 at 256K).
     """
-    pid = tl.program_id(0).to(tl.int64)
-    row = pid // groups
-    g = pid % groups
+    row = tl.program_id(0).to(tl.int64)
+    g = tl.program_id(1).to(tl.int64) * BLOCK_G + tl.arange(0, BLOCK_G)
+    g_mask = g < groups
     d = tl.arange(0, DIM)
-    key = tl.load(K_GROUPS + g * DIM + d).to(tl.float32)
-    total = tl.zeros((), dtype=tl.float32)
-    for h in tl.static_range(HEADS):
-        q = tl.load(Q + (row * HEADS + h) * DIM + d).to(tl.float32)
-        w = tl.load(WEIGHTS + row * HEADS + h).to(tl.float32)
-        total += w * tl.maximum(tl.sum(q * key, axis=0), 0.0)
-    tl.store(OUT + row * groups + g, total)
+    h = tl.arange(0, HEADS)
+    q = tl.load(Q + row * HEADS * DIM + h[:, None] * DIM + d[None, :]).to(tl.float32)
+    w = tl.load(WEIGHTS + row * HEADS + h).to(tl.float32)
+    k = tl.load(
+        K_GROUPS + g[:, None] * DIM + d[None, :], mask=g_mask[:, None], other=0.0
+    ).to(tl.float32)
+    dots = tl.dot(q, tl.trans(k), input_precision="ieee")
+    total = tl.sum(w[:, None] * tl.maximum(dots, 0.0), axis=0)
+    tl.store(OUT + row * groups + g, total, mask=g_mask)
 
 
 def compressed_indexer_scores(
@@ -225,9 +229,10 @@ def compressed_indexer_scores(
     groups = int(k_groups.shape[0])
     out = torch.empty((rows, groups), dtype=torch.float32, device=q.device)
     if rows and groups:
-        _compressed_scores_kernel[(rows * groups,)](
+        block_g = 64
+        _compressed_scores_kernel[(rows, triton.cdiv(groups, block_g))](
             q.float().contiguous(), head_weights.float().contiguous(), k_groups.float().contiguous(),
-            out, groups, HEADS=INDEX_HEADS, DIM=INDEX_HEAD_DIM, num_warps=4,
+            out, groups, HEADS=INDEX_HEADS, DIM=INDEX_HEAD_DIM, BLOCK_G=block_g, num_warps=4,
         )
     return out
 
@@ -286,27 +291,35 @@ def select_compressed_indices(
 
     # Prior complete groups live in [0, own_group); mask the rest to -inf.
     g_idx = torch.arange(groups, dtype=torch.int64, device=device)
-    visible = g_idx[None, :] < own_group[:, None]
-    masked = scores.to(torch.float32).masked_fill(~visible, float("-inf"))
-
-    prior_part = torch.full((rows, prior_budget), -1, dtype=torch.int64, device=device)
     k_prior = min(prior_groups, groups)
-    if k_prior > 0:
-        _, picked = torch.topk(masked, k_prior, dim=-1)
-        # Group id (not the score) decides validity, so a genuine -inf score
-        # still recalls its group exactly like the reference slice topk.
-        valid = picked < own_group[:, None]
-        # Sorted ascending by group id so recalled token ranks are ordered;
-        # invalid picks are pushed past every real group id and stay -1.
-        key = torch.where(valid, picked, torch.full_like(picked, groups))
-        key = key.sort(dim=-1).values
-        key_valid = key < groups
-        expanded = key[:, :, None] * group_size + offsets[None, None, :]
-        expanded = torch.where(key_valid[:, :, None], expanded, torch.full_like(expanded, -1))
-        prior_part[:, : k_prior * group_size] = expanded.reshape(rows, k_prior * group_size)
+    # Chunk over rows so the [chunk, groups] bool + FP32 temporaries stay
+    # bounded (a full [1024, 65536] mask + FP32 copy is ~320 MB).
+    chunk_rows = max(1, (1 << 24) // max(groups, 1))
+    for start in range(0, rows, chunk_rows):
+        stop = min(start + chunk_rows, rows)
+        n = stop - start
+        visible = g_idx[None, :] < own_group[start:stop, None]
+        masked = scores[start:stop].to(torch.float32).masked_fill(~visible, float("-inf"))
 
-    result[:, :prior_budget] = prior_part
-    own_tokens = own_group[:, None] * group_size + offsets[None, :]
-    own_valid = offsets[None, :] < own_count[:, None]
-    result[:, prior_budget:] = torch.where(own_valid, own_tokens, result[:, prior_budget:])
+        prior_part = torch.full((n, prior_budget), -1, dtype=torch.int64, device=device)
+        if k_prior > 0:
+            _, picked = torch.topk(masked, k_prior, dim=-1)
+            # Group id (not the score) decides validity, so a genuine -inf score
+            # still recalls its group exactly like the reference slice topk.
+            valid = picked < own_group[start:stop, None]
+            # Sorted ascending by group id so recalled token ranks are ordered;
+            # invalid picks are pushed past every real group id and stay -1.
+            key = torch.where(valid, picked, torch.full_like(picked, groups))
+            key = key.sort(dim=-1).values
+            key_valid = key < groups
+            expanded = key[:, :, None] * group_size + offsets[None, None, :]
+            expanded = torch.where(key_valid[:, :, None], expanded, torch.full_like(expanded, -1))
+            prior_part[:, : k_prior * group_size] = expanded.reshape(n, k_prior * group_size)
+
+        result[start:stop, :prior_budget] = prior_part
+        own_tokens = own_group[start:stop, None] * group_size + offsets[None, :]
+        own_valid = offsets[None, :] < own_count[start:stop, None]
+        result[start:stop, prior_budget:] = torch.where(
+            own_valid, own_tokens, result[start:stop, prior_budget:]
+        )
     return result

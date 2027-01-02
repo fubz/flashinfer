@@ -105,10 +105,16 @@ def test_mhc_hidden3072_specialization_compiles_offline_sm120(monkeypatch, tmp_p
     cuda_drv = pytest.importorskip("cuda.bindings.driver")
     from types import SimpleNamespace
 
+    from cutlass.cutlass_dsl import CuTeDSL
+    from b12x._lib import compiler as b12x_compiler
+    from b12x._lib.compile_options import clear_options_cache
     from b12x.norm.mhc import _fused_tf32, _preparation
     from b12x.preparation import DeviceIdentity, FrozenMapping
 
     monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(CuTeDSL._get_dsl().envar, "arch", "sm_120a")
+    monkeypatch.setattr(b12x_compiler, "_OFFLINE_CUTE_NO_JIT", True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
     monkeypatch.setattr(_fused_tf32, "current_cuda_stream", lambda: cuda_drv.CUstream(0))
     monkeypatch.setattr(_kernels, "current_cuda_stream", lambda: cuda_drv.CUstream(0))
@@ -118,6 +124,8 @@ def test_mhc_hidden3072_specialization_compiles_offline_sm120(monkeypatch, tmp_p
             shared_memory_per_block_optin=101_376, multi_processor_count=188
         ),
     )
+    b12x_compiler.clear_compile_cache()
+    clear_options_cache()
     _preparation._compile_mhc.cache_clear()
     try:
         caps = mhc.Caps(device="cpu", max_tokens=16, hidden_size=3072)
@@ -144,6 +152,8 @@ def test_mhc_hidden3072_specialization_compiles_offline_sm120(monkeypatch, tmp_p
         assert any("hidden3072" in name for name in names), names
     finally:
         _preparation._compile_mhc.cache_clear()
+        b12x_compiler.clear_compile_cache()
+        clear_options_cache()
 
 
 def test_ihc_triton_parity_cpu_interpreter():

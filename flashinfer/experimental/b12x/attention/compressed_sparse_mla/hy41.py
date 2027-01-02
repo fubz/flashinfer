@@ -19,8 +19,9 @@ slice is projected through ``kv_b_proj``'s key half into the 512-dim latent
 basis (``absorb_query``), scored against the latent plus the 64-dim RoPE dot,
 online-softmax-accumulated over the selected latent rows, and expanded back to
 256-dim values through ``kv_b_proj``'s value half (``expand_value``). The
-Triton kernel ``hy41_latent_attention_kernel`` implements the per-(row, head)
-online softmax over a flat cache with explicit per-row selected indices; cache
+Triton kernel ``hy41_latent_attention_kernel`` implements the per-(row, head
+tile) online softmax over a flat cache with explicit per-row selected indices;
+cache
 paging, top-k selection, ``kv_b_proj`` absorption, the gate, and the output
 projection are recipe-side operations.
 """
@@ -120,38 +121,67 @@ def hy41_latent_attention_kernel(
     HAS_SINK: tl.constexpr,
     D_KV: tl.constexpr,
     D_ROPE: tl.constexpr,
+    BLOCK_H: tl.constexpr = 16,
+    BLOCK_T: tl.constexpr = 16,
 ):
-    """Online-softmax absorbed attention over selected FP16 latent rows."""
+    """Online-softmax absorbed attention over selected FP16 latent rows.
+
+    One program handles ``BLOCK_H`` query heads of one row on grid
+    ``(rows, cdiv(heads, BLOCK_H))``: each tile of ``BLOCK_T`` selected KV
+    records is loaded once and reused across the head tile via ``tl.dot``,
+    instead of every head CTA re-fetching the same records.
+    """
     row = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h < heads
     d_kv = tl.arange(0, D_KV)
     d_rope = tl.arange(0, D_ROPE)
-    q_abs = tl.load(Q_ABS + (row * heads + head) * D_KV + d_kv).to(tl.float32)
-    q_rope = tl.load(Q_ROPE + (row * heads + head) * D_ROPE + d_rope).to(tl.float32)
+    q_abs = tl.load(
+        Q_ABS + (row * heads + h[:, None]) * D_KV + d_kv[None, :],
+        mask=h_mask[:, None], other=0.0,
+    ).to(tl.float32)
+    q_rope = tl.load(
+        Q_ROPE + (row * heads + h[:, None]) * D_ROPE + d_rope[None, :],
+        mask=h_mask[:, None], other=0.0,
+    ).to(tl.float32)
     length = tl.load(LENGTHS + row).to(tl.int32)
     length = tl.minimum(tl.maximum(length, 0), TOPK_STRIDE)
     if HAS_SINK:
-        sink = tl.load(SINK + head).to(tl.float32)
+        sink = tl.load(SINK + h, mask=h_mask, other=0.0).to(tl.float32)
         m = sink
         l = tl.exp(sink - m) + tl.where(length > 0, 0.0, 1.0)
     else:
         m = tl.where(length > 0, -1.0e30, 0.0)
         l = tl.where(length > 0, 0.0, 1.0)
-    acc = tl.zeros((D_KV,), dtype=tl.float32)
-    for i in range(0, length):
-        slot = tl.load(INDICES + row * TOPK_STRIDE + i).to(tl.int64)
-        if (slot >= 0) and (slot < num_slots):
-            lat = tl.load(KV_LATENT + slot * D_KV + d_kv).to(tl.float32)
-            rope = tl.load(KV_ROPE + slot * D_ROPE + d_rope).to(tl.float32)
-            score = (tl.sum(q_abs * lat, axis=0) + tl.sum(q_rope * rope, axis=0)) * sm_scale
-            m_new = tl.maximum(m, score)
-            alpha = tl.exp(m - m_new)
-            p = tl.exp(score - m_new)
-            l = l * alpha + p
-            acc = acc * alpha + p * lat
-            m = m_new
-    out = acc / tl.where(l > 0, l, 1.0)
-    tl.store(OUT + (row * heads + head) * D_KV + d_kv, out)
+    acc = tl.zeros((BLOCK_H, D_KV), dtype=tl.float32)
+    for i0 in range(0, length, BLOCK_T):
+        i = i0 + tl.arange(0, BLOCK_T)
+        i_mask = i < length
+        slot = tl.load(INDICES + row * TOPK_STRIDE + i, mask=i_mask, other=-1).to(tl.int64)
+        slot_valid = i_mask & (slot >= 0) & (slot < num_slots)
+        slot_safe = tl.where(slot_valid, slot, 0)
+        lat = tl.load(
+            KV_LATENT + slot_safe[:, None] * D_KV + d_kv[None, :],
+            mask=slot_valid[:, None], other=0.0,
+        ).to(tl.float32)
+        rope = tl.load(
+            KV_ROPE + slot_safe[:, None] * D_ROPE + d_rope[None, :],
+            mask=slot_valid[:, None], other=0.0,
+        ).to(tl.float32)
+        scores = tl.dot(q_abs, tl.trans(lat), input_precision="ieee")
+        scores += tl.dot(q_rope, tl.trans(rope), input_precision="ieee")
+        scores = tl.where(slot_valid[None, :], scores * sm_scale, float("-inf"))
+        m_new = tl.maximum(m, tl.max(scores, axis=1))
+        alpha = tl.exp(m - m_new)
+        p = tl.where(slot_valid[None, :], tl.exp(scores - m_new[:, None]), 0.0)
+        l = l * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha[:, None] + tl.dot(p, lat, input_precision="ieee")
+        m = m_new
+    out = acc / tl.where(l > 0, l, 1.0)[:, None]
+    tl.store(
+        OUT + (row * heads + h[:, None]) * D_KV + d_kv[None, :],
+        out, mask=h_mask[:, None],
+    )
 
 
 def hy41_latent_attention(
@@ -192,12 +222,13 @@ def hy41_latent_attention(
         raise ValueError("sink must be float32 [heads]")
     out = torch.empty((rows, heads, KV_LORA_RANK), dtype=torch.float32, device=q_abs.device)
     if rows and heads:
-        hy41_latent_attention_kernel[(rows, heads)](
+        block_h = 16
+        hy41_latent_attention_kernel[(rows, triton.cdiv(heads, block_h))](
             q_abs.contiguous(), q_rope.contiguous(), kv_latent.contiguous(), kv_rope.contiguous(),
             indices.contiguous(), int(indices.shape[1]), lengths.contiguous(),
             sink.contiguous() if sink is not None else q_abs,
             out, heads, int(kv_latent.shape[0]), float(sm_scale), HAS_SINK=sink is not None,
-            D_KV=KV_LORA_RANK, D_ROPE=QK_ROPE_HEAD_DIM, num_warps=4,
+            D_KV=KV_LORA_RANK, D_ROPE=QK_ROPE_HEAD_DIM, BLOCK_H=block_h, num_warps=8,
         )
     return out
 
