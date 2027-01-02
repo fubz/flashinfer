@@ -1,5 +1,9 @@
 """Triton hashing and K=4 MUL1 trellis row gather for Hy4-style n-gram tables.
 
+Import path (recipe helper, not in the package ``META.entry_points`` yet):
+``from b12x.sequence.engram import _ngram``.  Public API: ``ngram_hash`` and
+``ngram_dequant``.
+
 The table file (``ngram_embedding.safetensors``, ExLlamaV3
 ``exl3_ngram_trellis``) stores one 25-int16 ring per 96-dim head row: word 0 is
 the FP16 ring scale and words 1..24 are the tail-biting bitstream whose 4-bit
@@ -63,9 +67,9 @@ def _ngram_dequant_kernel(
     BIAS,
     OUT,
     tokens,
-    ROWS: tl.constexpr,
-    SHARD_START: tl.constexpr,
-    SHARD_END: tl.constexpr,
+    rows,
+    shard_start,
+    shard_end,
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
     DIM_PAD: tl.constexpr,
@@ -78,7 +82,7 @@ def _ngram_dequant_kernel(
     live = t < tokens
     dim_mask = i < DIM
     row = tl.load(HASHES + t * HEADS + head, mask=live, other=-1).to(tl.int64)
-    local = live & (row >= SHARD_START) & (row < SHARD_END) & (row < ROWS)
+    local = live & (row >= shard_start) & (row < shard_end) & (row < rows)
     # Word 0 is the FP16 ring scale; words 1..24 are the tail-biting bitstream.
     scale_bits = tl.load(TABLE + row * WORDS, mask=local, other=0).to(tl.uint16)
     scale = scale_bits.to(tl.float16, bitcast=True).to(tl.float32)
@@ -163,7 +167,7 @@ def ngram_dequant(table: torch.Tensor, hashes: torch.Tensor, bias: torch.Tensor,
     if count:
         _ngram_dequant_kernel[(count, NGRAM_HEADS)](
             table.contiguous(), hashes.contiguous(), bias.contiguous(), out,
-            count, ROWS=table_rows, SHARD_START=int(row_start), SHARD_END=int(row_end),
+            count, table_rows, int(row_start), int(row_end),
             HEADS=NGRAM_HEADS, DIM=NGRAM_HEAD_DIM, DIM_PAD=128, WORDS=NGRAM_WORDS,
             num_warps=2,
         )

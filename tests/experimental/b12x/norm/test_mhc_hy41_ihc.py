@@ -164,9 +164,6 @@ def test_ihc_triton_parity_cpu_interpreter():
     assert "CASE_OK" in result.stdout
 
 
-if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--case":
-    _ihc_case()
-    print("CASE_OK", flush=True)
 
 
 def test_ihc_apply_rejects_aliased_out():
@@ -188,7 +185,11 @@ def test_ihc_apply_rejects_aliased_out():
 
 
 def test_ihc_mix_rejects_cross_device_operands():
-    """fn/scale/base must live on x's device (checked before allocation)."""
+    """fn/scale/base must live on x's device (checked before allocation).
+
+    Uses a ``meta`` tensor for each operand in turn so the guard runs on CPU-only
+    hosts too and every branch (fn, scale, base) is covered, not just fn.
+    """
     import torch
 
     from b12x.norm.mhc import _ihc
@@ -197,12 +198,21 @@ def test_ihc_mix_rejects_cross_device_operands():
     fn = torch.randn(8, 256, dtype=torch.float32)
     scale = torch.tensor([0.01, -0.02], dtype=torch.float32)
     base = torch.randn(8, dtype=torch.float32)
-    if not torch.cuda.is_available():
-        pytest.skip("needs a second device to prove the cross-device check")
-    fn = fn.to("cuda")
-    try:
-        _ihc.ihc_mix(x, fn, scale, base, rms_eps=1e-5, hc_eps=1e-6)
-    except ValueError as exc:
-        assert "same device" in str(exc)
-    else:
-        raise AssertionError("expected ValueError for cross-device fn")
+    for name, replacement in (
+        ("fn", fn.to("meta")),
+        ("scale", scale.to("meta")),
+        ("base", base.to("meta")),
+    ):
+        kwargs = {"fn": fn, "scale": scale, "base": base, **{name: replacement}}
+        try:
+            _ihc.ihc_mix(x, kwargs["fn"], kwargs["scale"], kwargs["base"],
+                         rms_eps=1e-5, hc_eps=1e-6)
+        except ValueError as exc:
+            assert "same device" in str(exc), (name, exc)
+        else:
+            raise AssertionError(f"expected ValueError for off-device {name}")
+
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--case":
+    _ihc_case()
+    print("CASE_OK", flush=True)

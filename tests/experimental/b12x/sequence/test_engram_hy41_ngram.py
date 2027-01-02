@@ -100,11 +100,11 @@ def test_ngram_dequant_compiles_offline_sm120():
         fn=_ngram._ngram_dequant_kernel,
         signature={
             "TABLE": "*i16", "HASHES": "*i64", "BIAS": "*fp16", "OUT": "*bf16",
-            "tokens": "i32",
+            "tokens": "i32", "rows": "i32", "shard_start": "i32", "shard_end": "i32",
         },
         constexprs=dict(
-            ROWS=256, SHARD_START=0, SHARD_END=256, HEADS=_ngram.NGRAM_HEADS,
-            DIM=_ngram.NGRAM_HEAD_DIM, DIM_PAD=128, WORDS=_ngram.NGRAM_WORDS,
+            HEADS=_ngram.NGRAM_HEADS, DIM=_ngram.NGRAM_HEAD_DIM, DIM_PAD=128,
+            WORDS=_ngram.NGRAM_WORDS,
         ),
     )
     compiled = triton.compile(src, target=GPUTarget("cuda", 120, 32))
@@ -126,3 +126,27 @@ def test_ngram_dequant_parity_cpu_interpreter():
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--case":
     _dequant_case()
     print("CASE_OK", flush=True)
+
+
+def test_ngram_dequant_rejects_bad_bias_shape_and_device():
+    """The bias guards: shape -> ValueError, off-device -> ValueError (both before launch)."""
+    from b12x.sequence.engram import _ngram
+
+    table = torch.zeros((4, _ngram.NGRAM_WORDS), dtype=torch.int16)
+    hashes = torch.zeros((2, _ngram.NGRAM_HEADS), dtype=torch.int64)
+    try:
+        _ngram.ngram_dequant(table, hashes, torch.zeros((8, 96), dtype=torch.float16),
+                             row_start=0, row_end=4, table_rows=4)
+    except ValueError as exc:
+        assert "bias must be [16, 96]" in str(exc)
+    else:
+        raise AssertionError("expected ValueError for a bad bias shape")
+    # An off-device bias is rejected before any kernel launch.
+    off = torch.zeros((_ngram.NGRAM_HEADS, _ngram.NGRAM_HEAD_DIM), dtype=torch.float16,
+                      device="meta")
+    try:
+        _ngram.ngram_dequant(table, hashes, off, row_start=0, row_end=4, table_rows=4)
+    except ValueError as exc:
+        assert "same device" in str(exc)
+    else:
+        raise AssertionError("expected ValueError for an off-device bias")

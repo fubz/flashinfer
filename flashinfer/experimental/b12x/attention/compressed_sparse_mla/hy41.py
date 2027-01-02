@@ -1,5 +1,11 @@
 """Hy4.1-flash compressed MLA: FP16 latent KV records and absorbed attention.
 
+Import path (recipe helper, not in the package ``META.entry_points`` yet):
+``from b12x.attention.compressed_sparse_mla import hy41``.  Public API:
+``hy41_latent_attention``, ``hy41_latent_attention_reference``,
+``pack_hy41_mla_cache_reference``, ``absorb_query``, ``expand_value``,
+``apply_linear_gate``.
+
 Hy4.1-flash differs from DeepSeek V4.1 in three ways this module encodes:
 
 - The KV cache stores an **unquantized FP16** 576-dim latent per token
