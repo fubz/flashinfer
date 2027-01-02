@@ -186,8 +186,10 @@ def ihc_mix(x: torch.Tensor, fn: torch.Tensor, scale: torch.Tensor, base: torch.
     """Return per-token gates ``[tokens, 2*hc_mult]`` (pre then post) for four-stream ``x``.
 
     With ``has_post=False`` ``fn`` has ``hc_mult`` rows, ``scale`` one entry, and
-    the returned gates are the ``hc_head`` collapse weights (no magnitude or eps
-    is added; callers add ``hc_eps`` when using them as the reference does).
+    the returned gates are the ``hc_head`` collapse weights: sigmoid without the
+    post ``magnitude`` scaling.  ``hc_eps`` is added inside the kernel in both
+    modes (it is not left to the caller), so pass ``0.0`` to get the raw
+    sigmoid.
     """
     if x.ndim != 3 or x.shape[1] != IHC_MULT:
         raise ValueError(f"x must be [tokens, 4, hidden], got {tuple(x.shape)}")
@@ -261,6 +263,6 @@ def ihc_apply(x: torch.Tensor, gates: torch.Tensor, out: torch.Tensor | None = N
 
 
 def ihc_head_collapse(x: torch.Tensor, fn: torch.Tensor, scale: torch.Tensor,
-                      base: torch.Tensor, *, hc_eps: float):
-    """Return the four ``hc_head`` collapse weights ``[tokens, 4]``."""
-    return ihc_mix(x, fn, scale, base, rms_eps=1e-5, hc_eps=hc_eps, has_post=False)
+                      base: torch.Tensor, *, hc_eps: float, rms_eps: float = 1e-5):
+    """Return the four ``hc_head`` collapse weights ``[tokens, 4]`` (sigmoid + ``hc_eps``)."""
+    return ihc_mix(x, fn, scale, base, rms_eps=rms_eps, hc_eps=hc_eps, has_post=False)

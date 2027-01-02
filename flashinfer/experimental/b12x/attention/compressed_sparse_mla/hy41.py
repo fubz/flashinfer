@@ -149,10 +149,12 @@ def hy41_latent_attention_kernel(
     if HAS_SINK:
         sink = tl.load(SINK + h, mask=h_mask, other=0.0).to(tl.float32)
         m = sink
-        l = tl.exp(sink - m) + tl.where(length > 0, 0.0, 1.0)
+        l = tl.exp(sink - m)
     else:
-        m = tl.where(length > 0, -1.0e30, 0.0)
-        l = tl.where(length > 0, 0.0, 1.0)
+        # Loop-carried `m`/`l` must be rank-1 (BLOCK_H,) so their entry type
+        # matches the scf.yield type from `tl.max(scores, axis=1)`.
+        m = tl.full((BLOCK_H,), -1.0e30, dtype=tl.float32)
+        l = tl.zeros((BLOCK_H,), dtype=tl.float32)
     acc = tl.zeros((BLOCK_H, D_KV), dtype=tl.float32)
     for i0 in range(0, length, BLOCK_T):
         i = i0 + tl.arange(0, BLOCK_T)

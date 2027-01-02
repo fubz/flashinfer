@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 import torch
+import triton
 
 from b12x.attention._shared.mla import compressed_reference as crefs
 from b12x.attention._shared.mla import traits
@@ -122,6 +123,31 @@ def _mla_case():
     # Empty selection with a sink returns the zero latent accumulation (sink only).
     out_sink = mla.hy41_latent_attention(q_abs, q_rope, latent, rope, indices, lengths, sink, sm_scale=sm)
     assert torch.isfinite(out_sink).all()
+
+
+def test_hy41_latent_attention_compiles_offline_sm120_both_sink_paths():
+    """Both ``HAS_SINK`` paths must survive real Triton compilation.
+
+    ``TRITON_INTERPRET`` stores scalars as ``(1,)`` numpy arrays and never type-checks
+    ``scf.for`` loop-carried variables, so an interpreter-only parity test cannot catch a
+    rank mismatch between the loop entry and ``scf.yield`` (e.g. 0-D ``m``/``l`` under
+    ``HAS_SINK=False``).
+    """
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    sig = {
+        "Q_ABS": "*fp32", "Q_ROPE": "*fp32", "KV_LATENT": "*fp16", "KV_ROPE": "*fp16",
+        "INDICES": "*i32", "TOPK_STRIDE": "i32", "LENGTHS": "*i32", "SINK": "*fp32",
+        "OUT": "*fp32", "heads": "i32", "num_slots": "i32", "sm_scale": "fp32",
+    }
+    for has_sink in (True, False):
+        src = ASTSource(
+            fn=mla.hy41_latent_attention_kernel, signature=sig,
+            constexprs=dict(HAS_SINK=has_sink, D_KV=mla.KV_LORA_RANK,
+                            D_ROPE=mla.QK_ROPE_HEAD_DIM, BLOCK_H=16, BLOCK_T=16),
+        )
+        triton.compile(src, target=GPUTarget("cuda", 120, 32))
 
 
 def test_hy41_latent_attention_parity_cpu_interpreter():

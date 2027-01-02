@@ -67,6 +67,7 @@ META = OpMeta(
         "PAGED_INDEX_PAGE_SIZE",
         "write_glm_pool",
         "glm_unpooled",
+        "hy41_kpool",
         "is_supported",
         "clear_caches",
     ),
@@ -103,8 +104,16 @@ _BASE_GETATTR = __getattr__  # noqa: F821
 
 
 def __getattr__(name: str) -> Any:
-    if name in ("glm_unpooled", "hy41_kpool"):
-        value = importlib.import_module("." + name, __name__)
+    # Literal module names: the static dependency scanner
+    # (b12x/_lib/source_dependencies.py `_extract_static_lazy_exports`) only records
+    # constant AST targets, so a computed name would hide these from wildcard/
+    # unresolved-symbol closures.
+    if name == "glm_unpooled":
+        value = importlib.import_module(".glm_unpooled", __name__)
+        globals()[name] = value
+        return value
+    if name == "hy41_kpool":
+        value = importlib.import_module(".hy41_kpool", __name__)
         globals()[name] = value
         return value
     return _BASE_GETATTR(name)
