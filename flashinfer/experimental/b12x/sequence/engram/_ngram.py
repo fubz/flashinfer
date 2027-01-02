@@ -28,7 +28,7 @@ NGRAM_HEAD_BLOCK = 16
 NGRAM_MUL1 = tl.constexpr(0x83DCD12D)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tokens"])
 def _ngram_hash_kernel(
     TOKENS,
     MULTIPLIERS,

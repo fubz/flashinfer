@@ -94,6 +94,12 @@ def test_hy41_fp16_record_pack_unpack_roundtrip():
         cache, torch.tensor([37], dtype=torch.int64), page_size=16
     )
     assert torch.count_nonzero(tail) == 0
+    with pytest.raises(ValueError, match="num_pages must be an integer"):
+        crefs.pack_hy41_mla_cache_reference(latent, rope, page_size=16, num_pages=True)
+    with pytest.raises(ValueError, match="same device"):
+        crefs.unpack_hy41_mla_cache_reference(
+            cache, torch.tensor([0], dtype=torch.int64, device="meta"), page_size=16
+        )
 
 
 def test_hy41_absorption_matches_materialized_attention():

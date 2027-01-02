@@ -670,6 +670,8 @@ def pack_hy41_mla_cache_reference(
     min_pages = math.ceil(tokens / page_size) if tokens else 0
     if num_pages is None:
         num_pages = min_pages
+    if not isinstance(num_pages, int) or isinstance(num_pages, bool):
+        raise ValueError(f"num_pages must be an integer, got {num_pages!r}")
     if num_pages < min_pages:
         raise ValueError(
             f"num_pages {num_pages} cannot hold {tokens} tokens at page_size {page_size}"
@@ -705,6 +707,11 @@ def unpack_hy41_mla_cache_reference(
         )
     if indices.ndim != 1:
         raise ValueError("indices must be rank-1")
+    if indices.device != kv_cache.device:
+        raise ValueError(
+            f"indices and kv_cache must be on the same device, got "
+            f"{indices.device} and {kv_cache.device}"
+        )
     idx = indices.to(torch.int64)
     if idx.numel() == 0:
         empty = torch.empty(
